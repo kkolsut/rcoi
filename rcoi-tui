@@ -60,7 +60,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rcoi", "host")
 REMOTE = os.environ.get("AGENTVM_REMOTE", "agentvm")
-BASE = os.environ.get("AGENTVM_BASE", "main")
+BASE_ENV = os.environ.get("AGENTVM_BASE", "")
 LIST_INTERVAL = 15          # seconds between full refreshes
 STATUS_SECS = float(os.environ.get("RCOI_TUI_STATUS_SECS", 8))   # how long "done" messages stay (errors stay until a key is pressed)
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -99,6 +99,26 @@ def git(*args, cwd=None):
 def git_out(*args, cwd=None):
     rc, out = git(*args, cwd=cwd)
     return out.strip() if rc == 0 else ""
+
+
+def detect_base(path):
+    """The branch tasks start from, as git agent picks it: $AGENTVM_BASE, else
+    'git config agent.base', else origin's HEAD if that's main or master and
+    exists here, else main, else master."""
+    if BASE_ENV:
+        return BASE_ENV
+    b = git_out("config", "--get", "agent.base", cwd=path)
+    if b:
+        return b
+    has = lambda b: git("rev-parse", "-q", "--verify", "refs/heads/" + b, cwd=path)[0] == 0
+    b = git_out("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", cwd=path)
+    b = b[len("origin/"):] if b.startswith("origin/") else b
+    if b in ("main", "master") and has(b):
+        return b
+    for b in ("main", "master"):
+        if has(b):
+            return b
+    return "main"
 
 
 def host_repo(path):
@@ -152,23 +172,23 @@ def find_clones(dirs, here_top=None):
     return found
 
 
-def compare_base(path, local):
-    """Local main vs the host's main: (same|ahead|behind|diverged|unknown, note)."""
-    rc, out = git("ls-remote", "-q", REMOTE, "refs/heads/" + BASE, cwd=path)
+def compare_base(path, local, base):
+    """Local base branch (main or master) vs the host's: (same|ahead|behind|diverged|unknown, note)."""
+    rc, out = git("ls-remote", "-q", REMOTE, "refs/heads/" + base, cwd=path)
     host = out.split()[0] if rc == 0 and out.strip() else ""
     if not host:
-        return "unknown", "no %s on the agent host" % BASE
+        return "unknown", "no %s on the agent host" % base
     if not local:
-        return "unknown", "no local %s" % BASE
+        return "unknown", "no local %s" % base
     if host == local:
-        return "same", "%s in sync" % BASE
+        return "same", "%s in sync" % base
     known = git("cat-file", "-e", host + "^{commit}", cwd=path)[0] == 0
     if known and git("merge-base", "--is-ancestor", host, local, cwd=path)[0] == 0:
         n = git_out("rev-list", "--count", "%s..%s" % (host, local), cwd=path)
-        return "ahead", "%s: %s commit(s) not on the host (y: sync)" % (BASE, n)
+        return "ahead", "%s: %s commit(s) not on the host (y: sync)" % (base, n)
     if known and git("merge-base", "--is-ancestor", local, host, cwd=path)[0] == 0:
-        return "behind", "%s is behind the host's" % BASE
-    return "diverged", "%s differs from the host's" % BASE
+        return "behind", "%s is behind the host's" % base
+    return "diverged", "%s differs from the host's" % base
 
 
 # The agents' own interface on their screen (boxes, prompts, footers, key hints),
@@ -303,6 +323,7 @@ class Model:
         self.tasks = []                 # every repo's tasks; visible() filters by view
         self.repos = []                 # repos on the host, and ones with a local clone
         self.bases = {}                 # repo -> (state, note): local main vs the host's
+        self.base_names = {}            # repo -> its base branch (main or master)
         self.list_error = ""
         self.old_host = False           # coi-task on the host reports no agent states (too old)
         self.refreshing = False
@@ -320,6 +341,10 @@ class Model:
         self.preview_lines = 40         # screen lines to fetch (more in the full view)
         self.preview = "screen"         # full view: "screen" or "changes"
 
+    def base(self, repo):
+        """The repo's base branch (main or master), as last seen by refresh."""
+        return self.base_names.get(repo) or BASE_ENV or "main"
+
     def visible(self):
         return [t for t in self.tasks if self.view is None or t.repo == self.view]
 
@@ -332,13 +357,14 @@ class Model:
         tasks, repos = parse_task_list(out) if rc == 0 else ({}, [])
         err = "" if rc == 0 else (clean(out.strip().splitlines()[-1]) if out.strip() else "rcoi task list failed")
 
-        bases = {}
+        bases, base_names = {}, {}
         for repo, path in sorted(self.clones.items()):
+            base = base_names[repo] = detect_base(path)
             git("fetch", "-q", "--prune", REMOTE, cwd=path)
             fmt = "%(refname:lstrip=4)%09%(committerdate:relative)%09%(subject)"
             refs = git_out("for-each-ref", "--sort=-committerdate", "--format=" + fmt,
                            "refs/remotes/%s/agent/" % REMOTE, cwd=path)
-            local_base = git_out("rev-parse", "-q", "--verify", "refs/heads/" + BASE, cwd=path)
+            local_base = git_out("rev-parse", "-q", "--verify", "refs/heads/" + base, cwd=path)
             for line in refs.splitlines():
                 name, updated, subject = (line.split("\t", 2) + ["", ""])[:3]
                 t = tasks.get((repo, name))
@@ -351,7 +377,7 @@ class Model:
                                      "%s...%s" % (local_base, t.ref), cwd=path).split()
                     if len(counts) == 2:
                         t.behind, t.ahead = int(counts[0]), int(counts[1])
-            bases[repo] = compare_base(path, local_base)
+            bases[repo] = compare_base(path, local_base, base)
             for name in git_out("for-each-ref", "--format=%(refname:lstrip=3)", "refs/heads/review/", cwd=path).split():
                 t = tasks.get((repo, name))
                 if t is not None:
@@ -369,6 +395,7 @@ class Model:
             # A newer coi-task adds "work:" to every task line; none at all means an old one.
             self.old_host = rc == 0 and bool(tasks) and not any("   work: " in l for l in out.splitlines())
             self.bases = bases
+            self.base_names = base_names
             self.refreshing = False
             self.refreshed_at = time.time()
 
@@ -382,9 +409,10 @@ class Model:
         elif not sha:
             lines = ["(no agent/%s branch fetched in %s)" % (t.name, t.clone)]
         else:
-            log = git_out("log", "--format=%h %s (%cr)", "%s..%s" % (BASE, sha), cwd=t.clone)
-            stat = git_out("diff", "--stat", "%s...%s" % (BASE, sha), cwd=t.clone)
-            lines = ["commits not in %s:" % BASE] + (log.splitlines() or ["  (none)"])
+            base = self.base(t.repo)
+            log = git_out("log", "--format=%h %s (%cr)", "%s..%s" % (base, sha), cwd=t.clone)
+            stat = git_out("diff", "--stat", "%s...%s" % (base, sha), cwd=t.clone)
+            lines = ["commits not in %s:" % base] + (log.splitlines() or ["  (none)"])
             lines += [""] + (stat.splitlines() or ["(no changes)"])
         self.changes[key] = lines
         return lines
@@ -732,7 +760,7 @@ class UI:
                 self.scr.erase()
                 title = " %s · %s · %s " % (t.name, t.state,
                                             "live screen (every %gs)" % self.interval if mode == "screen"
-                                            else "changes: agent/%s vs %s" % (t.name, BASE))
+                                            else "changes: agent/%s vs %s" % (t.name, m.base(t.repo)))
                 self.put(0, 0, title.ljust(w), curses.A_REVERSE | curses.A_BOLD)
                 if mode == "changes":
                     top = max(0, min(top, len(lines) - body))
@@ -980,8 +1008,8 @@ class UI:
             repo = m.view or (cur.repo if cur else None)
             if not repo or repo not in m.clones:
                 return self.notify("no local clone of %s found" % repo if repo else "no repo selected")
-            if self.confirm("push %s's local %s to the agent host?" % (repo, BASE)):
-                m.start_action("sync %s %s" % (repo, BASE), [GIT_AGENT + ["sync"]], cwd=m.clones[repo])
+            if self.confirm("push %s's local %s to the agent host?" % (repo, m.base(repo))):
+                m.start_action("sync %s %s" % (repo, m.base(repo)), [GIT_AGENT + ["sync"]], cwd=m.clones[repo])
             return
         t = self.need_task()
         if t is None:
@@ -1023,11 +1051,11 @@ class UI:
             if ch == "P":
                 if self.confirm("push review/%s to agent/%s on the host?" % (t.name, t.name)):
                     m.start_action("push %s" % t.name, [GIT_AGENT + ["push", t.name]], cwd=t.clone)
-            elif self.confirm("merge local %s into review/%s and push it to the agent?" % (BASE, t.name)):
+            elif self.confirm("merge local %s into review/%s and push it to the agent?" % (m.base(t.repo), t.name)):
                 m.start_action("update %s" % t.name, [GIT_AGENT + ["update", t.name]], cwd=t.clone)
         elif ch == "m":
             ahead = "" if t.ahead is None else " (+%d)" % t.ahead
-            if self.need_local(t) and self.confirm("merge agent/%s%s into local %s?" % (t.name, ahead, BASE)):
+            if self.need_local(t) and self.confirm("merge agent/%s%s into local %s?" % (t.name, ahead, m.base(t.repo))):
                 m.start_action("merge %s" % t.name, [GIT_AGENT + ["merge", t.name]], cwd=t.clone)
         elif ch == "D":
             local = bool(t.clone)
@@ -1038,7 +1066,7 @@ class UI:
                 m.start_action("done %s" % t.name, [cmd], cwd=t.clone or None)
         elif ch == "X":
             local = bool(t.clone)
-            lost = "" if t.ahead is None else " (%d commit(s) not in %s)" % (t.ahead, BASE)
+            lost = "" if t.ahead is None else " (%d commit(s) not in %s)" % (t.ahead, m.base(t.repo))
             mine = " and review/%s in %s" % (t.name, os.path.basename(t.clone)) if local and t.review else ""
             if self.confirm("DROP %s%s: discard its branch, worktree and session%s?" % (t.name, lost, mine)):
                 cmd = GIT_AGENT + ["drop", t.name, "-y"] if local else RCOI + ["task", "drop", t.repo, t.name, "-y"]

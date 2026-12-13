@@ -76,7 +76,7 @@ which works with repo and task names instead of paths.
 | Agent host | `RCOI_HOST=user@host`, else the first line of `~/.config/rcoi/host` (`git agent` also takes `AGENTVM_HOST`) |
 | Extra SSH options for rcoi | `RCOI_SSH_OPTS="-p 2222 -i ~/.ssh/agent"` (word-split) |
 | git agent's remote name | `AGENTVM_REMOTE` (default `agentvm`) |
-| Branch agents start from | `AGENTVM_BASE` (default `main`) |
+| Branch agents start from | `AGENTVM_BASE`, else `git config agent.base` in the repo, else the repo's `main` or `master`, whichever it has (origin's HEAD decides when it has both) |
 | Where repos live on the agent host | `COI_TASK_SRC` (default `~/src`; `git agent init` assumes `~/src`) |
 | How long `--bg -p` waits for the agent | `COI_TASK_READY_TIMEOUT` seconds (default 180) |
 

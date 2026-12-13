@@ -2,7 +2,8 @@
 # coi-task - run AI agents in Coi containers, one git worktree + branch per task.
 # Repos live in ~/src; a task gets ~/src/<repo>-<task> on branch agent/<task>.
 #
-#   coi-task init   <repo>                 empty ~/src/<repo> that accepts pushes (run by `git agent init`)
+#   coi-task init   <repo> [branch]        empty ~/src/<repo> that accepts pushes to branch (default main;
+#                                          run by `git agent init`)
 #   coi-task new    <repo> <task> [--profile P] [mode]
 #                                          worktree ~/src/<repo>-<task> on agent/<task>, then start the agent
 #   coi-task shell  <repo> <task> [--profile P] [mode]
@@ -32,11 +33,11 @@
 #   coi-task drop   <repo> <task> [-y]     the same for unmerged work: discards it (asks first)
 #   coi-task list   [<repo>]               task worktrees, their sessions, what each agent is doing
 #                                          (agent: working | waiting | asking | no agent | starting)
-#                                          and its work (commits not in main, uncommitted files)
+#                                          and its work (commits not in main/master, uncommitted files)
 #   coi-task remove <repo> [-y]            drop every task, then delete ~/src/<repo> (run by `git agent remove`)
 #
 # Code arrives from the laptop over SSH (`git agent init` / `git agent sync`
-# push main here) and goes back the same way (`git agent list` fetches the
+# push main - or master - here) and goes back the same way (`git agent list` fetches the
 # agent/* branches); the agent host needs no GitHub credentials. From the laptop, run
 # any of this as `rcoi task ...` (and plain Coi commands as `rcoi ...`).
 set -euo pipefail
@@ -333,14 +334,15 @@ split_profile() {
 }
 
 cmd_init() {
-  [[ $# -eq 1 ]] || usage 1
+  [[ $# -eq 1 || $# -eq 2 ]] || usage 1
   valid "$1"
-  local repo="$SRC/$1"
+  local repo="$SRC/$1" base=${2:-main}
+  git check-ref-format --branch "$base" >/dev/null 2>&1 || die "invalid branch name: '$base'"
   [[ -e $repo ]] && die "$repo already exists"
   mkdir -p "$SRC"
-  git init -q -b main "$repo"
+  git init -q -b "$base" "$repo"
   # Non-bare, because worktrees hang off it; updateInstead lets a push to the
-  # checked-out main update the files as well (nobody edits ~/src/<repo>).
+  # checked-out branch (main or master) update the files as well (nobody edits ~/src/<repo>).
   git -C "$repo" config receive.denyCurrentBranch updateInstead
   exclude_placeholders "$repo"
   echo "coi-task: $repo ready for pushes"
@@ -435,7 +437,7 @@ agent_state() {   # agent_state <container>
 }
 
 # "+4 commits, 3 uncommitted" / "+4 commits, clean" for a task worktree:
-# commits on agent/<task> not in the repo's checked-out branch (main).
+# commits on agent/<task> not in the repo's checked-out branch (main or master).
 work_summary() {   # work_summary <repo dir> <task> <worktree>
   local n d
   n=$(git -C "$1" rev-list --count "HEAD..refs/heads/agent/$2" 2>/dev/null || echo "?")
@@ -535,12 +537,13 @@ cmd_done() {
   [[ $# -eq 2 ]] || usage 1
   local repo; repo=$(repo_dir "$1"); valid "$2"
   local wt="$SRC/$1-$2" branch="agent/$2"
-  # Check BEFORE touching anything: merged means contained in main, which the
-  # laptop updates with `git agent sync` after merging. A squash or rebase
+  # Check BEFORE touching anything: merged means contained in the checked-out
+  # branch (main or master), which the laptop updates with `git agent sync`
+  # after merging. A squash or rebase
   # merge doesn't count - use drop then.
   if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null \
      && ! git -C "$repo" merge-base --is-ancestor "$branch" HEAD; then
-    die "$branch is not in main - nothing removed. Merge it on the laptop and run 'git agent sync' first,
+    die "$branch is not in $(git -C "$repo" symbolic-ref -q --short HEAD || echo HEAD) - nothing removed. Merge it on the laptop and run 'git agent sync' first,
 or discard it with: coi-task drop $1 $2"
   fi
   if [[ -d $wt ]]; then
@@ -592,7 +595,7 @@ cmd_remove() {
   while read -r wt; do
     wts+=("$wt")
   done < <(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2)
-  # Agent branches not in main are work that exists only here.
+  # Agent branches not in main (or master) are work that exists only here.
   while read -r b; do
     [[ -n $b ]] || continue
     git -C "$repo" merge-base --is-ancestor "$b" HEAD 2>/dev/null || unmerged+=("$b")

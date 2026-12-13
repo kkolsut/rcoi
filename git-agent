@@ -3,8 +3,8 @@
 # Run inside a repo on your machine. `git agent help` for the commands.
 # Part of rcoi (install.sh installs both).
 #
-# The agent host is just a second git remote ("agentvm"): you push main to
-# it, agents commit to agent/<task> branches there (rcoi task new), you fetch
+# The agent host is just a second git remote ("agentvm"): you push main (or
+# master, whichever the repo uses) to it, agents commit to agent/<task> branches there (rcoi task new), you fetch
 # those back and review them here. Your other remotes (e.g. GitHub) only see
 # what you push to them yourself.
 set -euo pipefail
@@ -18,7 +18,25 @@ if [[ -z $HOST && -r $conf ]]; then
   read -r HOST <"$conf" || true
 fi
 REMOTE=${AGENTVM_REMOTE:-agentvm}
-BASE=${AGENTVM_BASE:-main}
+
+# The branch agents start from and get merged into: $AGENTVM_BASE, else the
+# repo's 'git config agent.base', else its primary branch - origin's HEAD when
+# that is main or master and exists here, else main, else master.
+detect_base() {
+  local b
+  if [[ -n ${AGENTVM_BASE:-} ]]; then echo "$AGENTVM_BASE"; return; fi
+  if b=$(git config --get agent.base 2>/dev/null) && [[ -n $b ]]; then echo "$b"; return; fi
+  b=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  b=${b#origin/}
+  if [[ $b == main || $b == master ]] && git rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1; then
+    echo "$b"; return
+  fi
+  for b in main master; do
+    if git rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1; then echo "$b"; return; fi
+  done
+  echo main
+}
+BASE=$(detect_base)
 
 usage() {
   cat <<EOF
@@ -56,7 +74,8 @@ usage: git agent <command> [task]
   <task> is the name given to 'git agent new' / 'rcoi task new <repo> <task>';
   where it's optional, it defaults to the task of the current review/<task> branch.
   Host: ${HOST:-<not set>} (AGENTVM_HOST, RCOI_HOST or $conf).
-  Env: AGENTVM_REMOTE ($REMOTE), AGENTVM_BASE ($BASE).
+  Env: AGENTVM_REMOTE ($REMOTE), AGENTVM_BASE ($BASE; by default the repo's main or
+  master, whichever it has - origin's HEAD decides if both; per repo: git config agent.base).
 EOF
 }
 
@@ -138,7 +157,7 @@ dirty_tasks() {
 # task_notes <task> <remote ref> <output of dirty_tasks>
 task_notes() {
   local n=()
-  # No commits beyond main: the agent hasn't committed (or it's merged already).
+  # No commits beyond $BASE: the agent hasn't committed (or it's merged already).
   if git merge-base --is-ancestor "$2" "refs/heads/$BASE" 2>/dev/null; then
     n+=("nothing new vs $BASE")
   fi
@@ -171,7 +190,7 @@ precheck() {
 add_remote() {
   git remote add "$REMOTE" "$HOST:src/$repo"
   # Fetch only the agent branches: agents could move other refs in the host's
-  # repo (e.g. main), and those should never show up here.
+  # repo (e.g. $BASE), and those should never show up here.
   git config "remote.$REMOTE.fetch" "+refs/heads/agent/*:refs/remotes/$REMOTE/agent/*"
 }
 
@@ -180,9 +199,12 @@ case $cmd in
     precheck
     git rev-parse -q --verify "refs/heads/$BASE" >/dev/null || die "no local branch $BASE to push"
     # coi-task (on the agent host) makes ~/src/<repo> accept pushes to its
-    # checked-out main.
-    # shellcheck disable=SC2029  # expands here on purpose; $repo is validated above
-    ssh "$HOST" coi-task init "$repo" || die "init on the agent host failed (if ~/src/$repo is already there from another machine: git agent connect)"
+    # checked-out $BASE. (main is its default: no argument then, so an older
+    # coi-task still works.)
+    [[ $BASE =~ ^[A-Za-z0-9._/-]+$ ]] || die "bad branch name: $BASE"
+    init_args=("$repo"); [[ $BASE == main ]] || init_args+=("$BASE")
+    # shellcheck disable=SC2029  # expands here on purpose; $repo and $BASE are validated above
+    ssh "$HOST" coi-task init "${init_args[@]}" || die "init on the agent host failed (if ~/src/$repo is already there from another machine: git agent connect)"
     add_remote
     git push -q "$REMOTE" "$BASE"
     echo "ready: rcoi task new $repo <task> --bg -p \"<prompt>\""
@@ -194,7 +216,7 @@ case $cmd in
       || die "no $BASE in src/$repo on $HOST (new repo there? use: git agent init)"
     add_remote
     git fetch -q "$REMOTE"
-    # Tell how this main relates to the host's, so sync doesn't surprise.
+    # Tell how this $BASE relates to the host's, so sync doesn't surprise.
     host_base=$(git ls-remote -q "$REMOTE" "refs/heads/$BASE" | cut -f1)
     if ! git rev-parse -q --verify "refs/heads/$BASE" >/dev/null; then
       note="no local $BASE yet"
@@ -233,7 +255,7 @@ case $cmd in
     fi
     ;;
   sync)
-    # Plain push, never forced: if it's rejected, main on the agent host was moved
+    # Plain push, never forced: if it's rejected, $BASE on the agent host was moved
     # (by an agent?) - look before you overwrite it.
     need_remote
     git push "$REMOTE" "$BASE"
