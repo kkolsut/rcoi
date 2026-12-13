@@ -43,8 +43,9 @@
   inside a double-quoted shell string in the container, so `$(…)` or backticks
   would be executed. coi-task's `send` and `--bg -p` use `tmux send-keys -l`
   through `incus exec` instead, which passes the text as an argument with no
-  shell involved. Newlines become spaces (Enter would submit early). Prefer
-  them over `rcoi tmux send`.
+  shell involved. A multi-line prompt is pasted instead (a tmux buffer and
+  bracketed paste), so its newlines stay newlines rather than submitting
+  early. Prefer them over `rcoi tmux send`.
 - **Quoting:** use single quotes when a prompt contains `!` or `$`, because
   inside double quotes your shell expands them before rcoi sees them.
 - **Terminals:** kitty, Ghostty and the like send a `TERM` the host may not

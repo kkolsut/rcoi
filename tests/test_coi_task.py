@@ -157,6 +157,29 @@ class AgentStateTest(unittest.TestCase):
         self.assertNotIn("agent:", main)
         self.assertNotIn("work:", main)
 
+    def test_prompts_are_recorded_and_kept_after_drop(self):
+        self.screen(CLAUDE_WAITING)
+        self.coi_task("send", "demo", "fix", "first line\nsecond $(x)")
+        tdir = os.path.join(self.d, ".coi", "tasks", "demo", "fix")
+        saved = os.listdir(os.path.join(tdir, "prompts"))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0].endswith("-send.md"), saved)
+        with open(os.path.join(tdir, "prompts", saved[0])) as f:
+            self.assertEqual(f.read(), "first line\nsecond $(x)\n")
+        os.makedirs(os.path.join(tdir, "notes"))
+        with open(os.path.join(tdir, "notes", "NOTES.md"), "w") as f:
+            f.write("plan: fix it\n")
+        out = self.coi_task("notes", "demo", "fix")
+        self.assertIn("second $(x)", out)
+        self.assertIn("plan: fix it", out)
+
+        self.coi_task("drop", "demo", "fix", "-y")
+        self.assertFalse(os.path.exists(tdir))
+        archived = os.listdir(os.path.join(self.d, ".coi", "tasks", "demo", ".archive"))
+        self.assertEqual(len(archived), 1)
+        self.assertTrue(archived[0].startswith("fix-"), archived)
+        self.assertIn("plan: fix it", self.coi_task("notes", "demo", "fix"))   # still found
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,7 +28,44 @@ done   <repo> <task>                         stop + remove worktree + branch (me
 drop   <repo> <task> [-y]                    the same, discarding unmerged work
 list   [<repo>]                              tasks, sessions, profiles, agent state, work
 remove <repo> [-y]                           drop every task, delete ~/src/<repo> (git agent remove)
+notes  <repo> <task>                         the task's record: prompts, the agent's notes, transcripts
 ```
+
+## Task records: prompts, notes, transcripts
+
+Each task keeps a record on the agent host, next to Coi's own files:
+
+```
+~/.coi/tasks/
+  <repo>/
+    <task>/
+      task.json                     repo, task, branch, worktree, profile, created
+      prompts/
+        20261213-130501-new.md      every prompt the agent got, one file each:
+        20261213-142210-send.md     -new (first), -start (u / shell), -send
+      notes/                        the agent's own notes, mounted read-write into its
+        NOTES.md                    container at /coi-notes
+      transcripts/
+        coi-6c7b072b-1/             the agent's whole conversation (Claude's
+          .claude/projects/...jsonl ~/.claude/projects, Codex's ~/.codex/sessions),
+                                    copied out when coi-task stops the session
+    .archive/
+      <task>-20261214-091500/       the same, moved here by done / drop
+```
+
+- **Notes.** When `coi-task` starts a container it mounts the task's `notes/`
+  there at `/coi-notes`, and adds one sentence to the first prompt asking the
+  agent to keep a work log in `/coi-notes/NOTES.md` (plan, decisions and why,
+  findings, what's done and what's left). The log lives outside the repo, so it
+  never ends up in a commit. Don't ask an agent to write out its raw
+  reasoning: Claude's safeguards refuse that. Its full conversation is in
+  `transcripts/` anyway.
+- **Transcripts** are copied when `coi-task` stops the session (`stop`, `done`,
+  `drop`, restart). A container you shut down with plain `coi` isn't copied.
+- **See it:** `rcoi task notes <repo> <task>` (or `N` in rcoi-tui) prints the
+  prompts and notes; for a task that's done, the newest archived one.
+- `COI_TASK_HOME` moves the folder; `COI_TASK_NOTES=0` turns the mount and the
+  extra sentence off.
 
 **`git agent`**
 ```
@@ -79,6 +116,8 @@ which works with repo and task names instead of paths.
 | Branch agents start from | `AGENTVM_BASE`, else `git config agent.base` in the repo, else the repo's `main` or `master`, whichever it has (origin's HEAD decides when it has both) |
 | Where repos live on the agent host | `COI_TASK_SRC` (default `~/src`; `git agent init` assumes `~/src`) |
 | How long `--bg -p` waits for the agent | `COI_TASK_READY_TIMEOUT` seconds (default 180) |
+| Task records (prompts, notes, transcripts) | `COI_TASK_HOME` (default `~/.coi/tasks` on the host); `COI_TASK_NOTES=0`: no notes mount |
+| Where rcoi-tui looks for local repos | `RCOI_TUI_ROOTS` (colon-separated; default `~/Projects`, `~/src`, `~/code` and the current repo's folder) |
 
 SSH must log in **without a password prompt** (key or Kerberos), because
 `git agent` and pipes need that. Interactive `rcoi` works either way. SSH

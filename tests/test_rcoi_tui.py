@@ -139,15 +139,51 @@ class ParseTest(unittest.TestCase):
         # The repo we're in wins over another clone of the same host repo.
         self.assertEqual(tui.find_clones([d], os.path.join(d, "dup"))["alpha"], os.path.join(d, "dup"))
 
+    def test_profile_choices(self):
+        names = tui.parse_profiles(PROFILES)
+        self.assertEqual(names, ["claude-opus", "claude-opus-research", "codex", "default", "lonely-research",
+                                 "research"])
+        self.assertEqual(tui.profile_choices(names),
+                         [("", "research"), ("claude-opus", "claude-opus-research"), ("codex", ""),
+                          ("lonely-research", "")])
+        self.assertEqual(tui.profile_choices(["codex"]), [("", ""), ("codex", "")])
+
+    def test_projects(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for name, remote in (("linked", "h:src/linked-on-host"), ("fresh", None), ("elsewhere", None)):
+            p = os.path.join(d, name)
+            os.makedirs(p)
+            subprocess.run(["git", "init", "-q", p], check=True)
+            if remote:
+                subprocess.run(["git", "-C", p, "remote", "add", "agentvm", remote], check=True)
+        os.makedirs(os.path.join(d, "not-a-repo"))
+        ps = {p.name: (p.state, os.path.basename(p.path)) for p in
+              tui.projects([d], {"linked-on-host": os.path.join(d, "linked")}, ["elsewhere", "hostonly"])}
+        self.assertEqual(ps, {"linked-on-host": ("host", "linked"), "fresh": ("init", "fresh"),
+                              "elsewhere": ("connect", "elsewhere"), "hostonly": ("remote", "")})
+
     def test_valid_name(self):
         self.assertTrue(tui.valid_name("red-giant_2.x"))
         for bad in ("", ".hidden", "a b", "a/b", "$(x)"):
             self.assertFalse(tui.valid_name(bad), bad)
 
 
+PROFILES = """\
+NAME                    IMAGE        PERSISTENT  INHERITS  SOURCE
+claude-opus             (default)    -           -         /home/u/.coi/profiles/claude-opus/config.toml
+claude-opus-research    (default)    -           -         /home/u/.coi/profiles/claude-opus-research/config.toml
+codex                   (default)    -           -         /home/u/.coi/profiles/codex/config.toml
+default                 coi-default  -           -         (built-in)
+lonely-research         (default)    -           -         /home/u/.coi/profiles/lonely-research/config.toml
+research                (default)    -           -         /home/u/.coi/profiles/research/config.toml
+"""
+
 FAKE_RCOI = r"""#!/usr/bin/env bash
 printf '%s\n' "rcoi $*" >>"$FAKE_LOG"
 case "$1 $2" in
+  "profile list") cat "$FAKE_DIR/profiles" ;;
+  "task notes") echo "## prompt 20261213-new.md"; echo "PROMPT OF $4" ;;
   "task list") cat "$FAKE_DIR/list" ;;
   "task peek")
     if [[ $4 == dead ]]; then
@@ -181,6 +217,13 @@ class TuiTest(unittest.TestCase):
             os.chmod(p, 0o755)
         self.log = os.path.join(self.d, "calls")
         open(self.log, "w").close()
+        with open(os.path.join(self.d, "profiles"), "w") as f:
+            f.write(PROFILES)
+        # $EDITOR for the prompt: writes a two-line prompt with shell syntax in it.
+        self.editor = os.path.join(bin_, "fake-editor")
+        with open(self.editor, "w") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' 'fix $(rm -rf ~) and `x`' 'second line' >\"$1\"\n")
+        os.chmod(self.editor, 0o755)
 
         # The "host": a repo with main and agent/work, agent/dead, as git agent would fetch.
         host = os.path.join(self.d, "src", "demo")
@@ -229,7 +272,7 @@ class TuiTest(unittest.TestCase):
             return f.read().splitlines()
 
     def start(self, *args):
-        env = dict(os.environ, RCOI_HOST="fake@host", FAKE_LOG=self.log, FAKE_DIR=self.d,
+        env = dict(os.environ, RCOI_HOST="fake@host", FAKE_LOG=self.log, FAKE_DIR=self.d, EDITOR=self.editor,
                    RCOI_TUI_ROOTS=os.path.join(self.d, "laptop"), RCOI_TUI_STATUS_SECS="1",
                    TERM="xterm-256color", LINES="40", COLUMNS="140", ESCDELAY="25")
         env.pop("RCOI_SSH_OPTS", None)
@@ -341,13 +384,71 @@ class TuiTest(unittest.TestCase):
         self.start()
         self.ready()
         self.key("n")
-        self.wait_for("name:")
-        self.key("fresh\r")
-        self.wait_for("the default")            # curses redraws only what changed: match the tails
-        self.key("codex\r")
-        self.wait_for("just start it")
-        self.key("fix $(rm -rf ~) and `x`\r")   # passed as one argument, never through a shell
-        self.wait_call("git agent new fresh --profile codex --bg -p fix $(rm -rf ~) and `x`")
+        self.wait_for("new task")
+        self.wait_for("give the task a name")    # project: this repo; on the name row
+        self.key("\r")
+        self.wait_for("task name")
+        self.key("fresh\r")                     # -> profile row
+        self.wait_for("from the host's")
+        self.key("\r")
+        self.wait_for("research: claude-opus-research")   # mirrors aren't listed on their own
+        self.key("c")                           # jump to claude-opus
+        self.key("\r")
+        self.key("j")                           # research
+        self.key(" ")
+        self.wait_for("-research --bg")         # the command line below the form
+        self.key("j")                           # prompt: $EDITOR
+        self.key("\r")
+        self.wait_for("2 lines")
+        self.key("j\r")                         # start
+        self.wait_call("git agent new fresh --profile claude-opus-research --bg -p fix $(rm -rf ~) and `x`")
+        self.assertIn("second line", self.calls())     # one argument, newline and all
+        self.assertIn("rcoi profile list", self.calls())
+
+    def test_new_task_in_a_repo_not_on_the_host(self):
+        p = os.path.join(self.d, "laptop", "newproj")
+        os.makedirs(p)
+        subprocess.run(["git", "init", "-q", p], check=True)
+        self.start()
+        self.ready()
+        self.key("n")
+        self.wait_for("give the task a name")
+        self.key("k\r")                         # project row: the picker
+        self.wait_for("not on the host: git agent init")
+        self.wait_for("on the host only")       # lone: no clone here
+        self.key("n\r")                         # jump to newproj
+        self.wait_for("run git agent init in")
+        self.key("y\r")
+        self.wait_call("git agent init")
+        self.assertIn("git agent init @ newproj", self.cwd_calls())
+        self.key("\r")
+        self.wait_for("task name")
+        self.key("first\r")
+        self.key("jj")                          # past research, to the prompt
+        self.key("i")
+        self.wait_for("prompt: ")
+        self.key("go\r")
+        self.key("j\r")
+        self.wait_call("git agent new first --bg -p go")
+        self.assertIn("git agent new first --bg -p go @ newproj", self.cwd_calls())
+
+    def test_new_task_cancel_runs_nothing(self):
+        self.start()
+        self.ready()
+        self.key("n")
+        self.wait_for("give the task a name")
+        self.key("\x1b")
+        self.wait_for("LAST COMMIT")
+        self.read(0.5)
+        self.assertFalse([c for c in self.calls() if " new " in c])
+
+    def test_notes_view(self):
+        self.start()
+        self.ready()
+        self.key("j")
+        self.key("N")
+        self.wait_for("PROMPT OF work")
+        self.assertIn("rcoi task notes demo work", self.calls())
 
     def test_wip_view(self):
         self.start()

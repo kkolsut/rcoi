@@ -80,6 +80,18 @@ EOF
 rcoi task new <repo> <task> --profile opus-max --bg -p "..."
 ```
 
+### Research mirrors
+
+Agents normally reach the internet only through the host's proxy. For a task
+that needs open internet access (research, docs, package mirrors), give a
+profile a mirror named `<profile>-research` that changes only `[network]` (and
+the proxy settings), e.g. `claude-opus` and `claude-opus-research`. `research`
+alone is the default profile's mirror.
+
+rcoi-tui lists each profile once and turns the mirror into a **research**
+checkbox in its new-task form. On the command line, pass the mirror:
+`--profile claude-opus-research`.
+
 Rules:
 - A Claude profile needs only `[tool.claude]`; it inherits `name = "claude"`
   from the global config.

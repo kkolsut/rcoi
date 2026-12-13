@@ -12,6 +12,8 @@ small bash scripts, and a terminal UI on top of them:
   agent host needs no GitHub (or other forge) credentials.
 - **`coi-task`** (agent host): one git worktree + branch + Coi session per
   task. It starts agents in the background, types prompts in, and cleans up.
+  It keeps each task's prompts, the agent's notes and its transcripts in
+  `~/.coi/tasks/` on the host.
 - **`rcoi-tui`** (your machine, optional): one screen for a repo's tasks, their
   branches and each agent's live screen, with keys for the commands above.
   See [docs/tui.md](docs/tui.md).
@@ -148,7 +150,10 @@ git agent done fix             # remove the task: session, worktree, agent/fix a
 git agent drop fix             # ...or discard it instead (asks first)
 ```
 
-Or all of it on one screen: `rcoi-tui` (see [docs/tui.md](docs/tui.md)).
+Or all of it on one screen: `rcoi-tui` (see [docs/tui.md](docs/tui.md)). Its
+new-task form (`n`) picks the project from `~/Projects` (running `git agent
+init` when needed), the profile from the host (with a research checkbox for
+the open-internet mirror), and takes the prompt from your editor.
 
 ## More documentation
 
@@ -156,7 +161,7 @@ Or all of it on one screen: `rcoi-tui` (see [docs/tui.md](docs/tui.md)).
 |---|---|
 | [Workflow](docs/workflow.md) | the task lifecycle step by step: progress, follow-ups, reviewing and working on a task together, keeping or discarding it; recipes |
 | [Models, profiles and Codex](docs/profiles.md) | picking a model or effort, profiles, a second Claude account, Codex |
-| [Terminal UI](docs/tui.md) | `rcoi-tui`: keys, repos and local clones, agent states |
-| [Reference](docs/reference.md) | every `rcoi task` and `git agent` command; settings |
+| [Terminal UI](docs/tui.md) | `rcoi-tui`: keys, the new-task form, repos and local clones, agent states |
+| [Reference](docs/reference.md) | every `rcoi task` and `git agent` command; task records (prompts, notes, transcripts); settings |
 | [Troubleshooting](docs/troubleshooting.md) | common problems; things to know (detaching, tmux, prompts, quoting) |
 | [Security](docs/security.md) | what agents can access, what rcoi adds |
