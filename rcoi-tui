@@ -1102,19 +1102,20 @@ class UI:
         self.put(0, 0, (" new task   host: %s" % (m.host or "<not set>")).ljust(w), curses.A_REVERSE | curses.A_BOLD)
         p = f["project"]
         research = self.research_of(f["profile"])
-        if m.profiles is None:
-            rnote = "open internet (the profile's -research mirror)"
-        elif research:
-            rnote = "open internet: %s" % research
+        if research:
+            rnote = "open internet access: starts %s" % research
+        elif m.profiles is None:
+            rnote = "not available (reading the host's profiles...)"
         else:
-            rnote = "(no research variant of %s on the host)" % (f["profile"] or "the default profile")
+            rnote = "not available for %s (no %s profile on the host)" % (
+                f["profile"] or "the default profile", (f["profile"] + RESEARCH) if f["profile"] else "research")
         prompt_lines = f["prompt"].splitlines()
         fields = [
             ("project", p.name if p else "(Enter: pick one)",
              ("%s   %s" % (p.note, p.path.replace(os.path.expanduser("~"), "~", 1))) if p else ""),
             ("name", f["name"] or "(Enter: type it)", ""),
             ("profile", f["profile"] or "(default)", "from the host's ~/.coi/profiles"),
-            ("research", "[x]" if f["research"] else "[ ]", rnote),
+            ("research", "[x]" if f["research"] else ("[ ]" if research else "[-]"), rnote),
             ("prompt", ("%d line%s, %d chars" % (len(prompt_lines), "" if len(prompt_lines) == 1 else "s",
                                                   len(f["prompt"]))) if f["prompt"].strip() else "(none: just start it)",
              "Enter/e: $EDITOR   i: one line here"),
@@ -1122,6 +1123,8 @@ class UI:
         y = 2
         for key, val, note in fields:
             attr = curses.A_REVERSE if key == row else 0
+            if key == "research" and not research:
+                attr |= self.c("dim")           # disabled: no research profile for this one
             self.put(y, 2, " %-9s %s " % (key, val), attr | (curses.A_BOLD if key == row else 0))
             self.put(y, 4 + 10 + len(val) + 2, note, self.c("dim"))
             y += 1
@@ -1209,22 +1212,23 @@ class UI:
             if name is not None and (not name.strip() or valid_name(name.strip())):
                 f["profile"] = name.strip()
             return
-        rows = [(n, "%-24s %s" % (n or "(default)", ("research: " + r) if r else ""), 0)
+        rows = [(n, "%-24s %s" % (n or "(default)", "(research available)" if r else ""), 0)
                 for n, r in profile_choices(m.profiles)]
-        got = self.pick("profile  (on the host: ~/.coi/profiles; research mirrors are the checkbox)", rows, f["profile"])
+        got = self.pick("profile  (from the host; research: the checkbox in the form)", rows, f["profile"])
         if got is not None:
             f["profile"] = got
             if f["research"] and not self.research_of(got):
                 f["research"] = False
-                self.notify("%s has no research variant: research is off" % (got or "the default profile"))
+                self.notify("research is not available for %s: unticked" % (got or "the default profile"))
 
     def form_research(self, f):
         if self.m.profiles is None:
             self.m.load_profiles()
-        if f["research"] or self.research_of(f["profile"]):
+        if self.research_of(f["profile"]):
             f["research"] = not f["research"]
-        else:
-            self.notify("no research variant of %s on the host" % (f["profile"] or "the default profile"))
+        else:                                   # disabled
+            f["research"] = False
+            self.notify("research is not available for %s" % (f["profile"] or "the default profile"))
 
     def form_prompt(self, f, editor=True):
         if editor:

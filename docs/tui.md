@@ -64,7 +64,7 @@ its own clone (`new` pushes main first, `done`/`drop` also delete
    project   myrepo     on the agent host   ~/Projects/myrepo
    name      fix-login
    profile   claude-opus   from the host's ~/.coi/profiles
-   research  [x]   open internet: claude-opus-research
+   research  [x]   open internet access: starts claude-opus-research
    prompt    3 lines, 212 chars   Enter/e: $EDITOR   i: one line here
              │ Fix the login bug: ...
 
@@ -82,7 +82,9 @@ its own clone (`new` pushes main first, `done`/`drop` also delete
 - **profile**: the host's profiles, read with `coi profile list`. A profile
   `P-research` is `P`'s mirror with open internet access, so it isn't listed on
   its own: tick **research** (Space) to start `P-research` instead of `P`
-  (`research` for the default profile). It says so when a profile has none.
+  (`research` for the default profile). The list notes "(research
+  available)" next to each profile that has one; for the others the checkbox
+  is disabled (`[-]`).
 - **prompt**: Enter (or `e`) edits it in `$VISUAL` / `$EDITOR` (else nano or
   vi); `i` types one line in place. Newlines are kept: coi-task pastes
   multi-line prompts into the agent instead of typing them.

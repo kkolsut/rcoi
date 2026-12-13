@@ -391,7 +391,7 @@ class TuiTest(unittest.TestCase):
         self.key("fresh\r")                     # -> profile row
         self.wait_for("from the host's")
         self.key("\r")
-        self.wait_for("research: claude-opus-research")   # mirrors aren't listed on their own
+        self.wait_for("(research available)")   # mirrors aren't listed on their own
         self.key("c")                           # jump to claude-opus
         self.key("\r")
         self.key("j")                           # research
@@ -404,6 +404,22 @@ class TuiTest(unittest.TestCase):
         self.wait_call("git agent new fresh --profile claude-opus-research --bg -p fix $(rm -rf ~) and `x`")
         self.assertIn("second line", self.calls())     # one argument, newline and all
         self.assertIn("rcoi profile list", self.calls())
+
+    def test_research_is_disabled_without_a_research_profile(self):
+        self.start()
+        self.ready()
+        self.key("n")
+        self.wait_for("give the task a name")
+        self.key("\r")
+        self.key("x\r")
+        self.key("\r")                          # profile picker
+        self.wait_for("(research available)")
+        self.key("cc\r")                        # 2nd "c": codex, no codex-research
+        self.wait_for("not available for codex")
+        self.key(" ")
+        self.wait_for("research is not available for codex")
+        self.key("jjj\r")                       # start: without research
+        self.wait_call("git agent new x --profile codex --bg")
 
     def test_new_task_in_a_repo_not_on_the_host(self):
         p = os.path.join(self.d, "laptop", "newproj")
