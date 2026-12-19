@@ -19,6 +19,7 @@ FAKE_INCUS = r"""#!/usr/bin/env bash
 case $1 in
   list) cat "$FAKE_DIR/incus.json" ;;
   exec)
+    if [[ -e $FAKE_DIR/hang ]]; then exec sleep 60; fi
     if [[ -e $FAKE_DIR/no-tmux ]]; then
       echo "can't find session: coi-coi-x-1" >&2; exit 1
     fi
@@ -141,6 +142,13 @@ class AgentStateTest(unittest.TestCase):
     def test_no_agent(self):
         open(os.path.join(self.d, "no-tmux"), "w").close()
         self.assertEqual(self.coi_task("status", "demo", "fix").split("  ")[0].strip(), "no agent")
+
+    def test_unresponsive_container_does_not_hang_the_list(self):
+        # A container stuck at its memory limit: incus exec never returns.
+        open(os.path.join(self.d, "hang"), "w").close()
+        self.env["COI_TASK_CAPTURE_TIMEOUT"] = "1"
+        line = next(l for l in self.coi_task("list").splitlines() if "[agent/fix]" in l)
+        self.assertIn("agent: unresponsive", line)
 
     def test_stopped_and_work(self):
         self.running(False)

@@ -543,9 +543,12 @@ cmd_send() {
 # started yet; that's what the repeated checks are for, too.
 # The agent's screen, from tmux in the container directly: a quarter of the
 # time `coi tmux capture` takes. -T: no pty. Fails (can't find session) when
-# the agent's tmux session is gone.
+# the agent's tmux session is gone; exits 124 when the container doesn't answer
+# in time (frozen, or throttled at its memory limit) - an exec into it would
+# otherwise hang, and with it every `list` and the TUI's polling.
 capture() {   # capture <container>
-  incus exec -T "$1" --user 1000 -- tmux capture-pane -p -t "=coi-$1:" </dev/null
+  timeout -k 2 "${COI_TASK_CAPTURE_TIMEOUT:-10}" \
+    incus exec -T "$1" --user 1000 -- tmux capture-pane -p -t "=coi-$1:" </dev/null
 }
 
 # What the agent in a container is doing, read from its screen (like `wait`):
@@ -553,12 +556,17 @@ capture() {   # capture <container>
 #   asking    a question or approval on screen (permission, trust, login, a choice)
 #   waiting   its input box is back: the turn ended - done, or it wants a reply
 #   no agent  the container runs but the agent's tmux session is gone
+#   unresponsive  the container didn't answer in time (overloaded: memory limit, CPU)
 #   starting  none of these yet (booting, or a screen it doesn't know)
 # Best effort: it matches the agents' own screen text. Only the bottom of the
 # screen counts, so text in the conversation can't fool it.
 agent_state() {   # agent_state <container>
-  local screen
-  if ! screen=$(capture "$1" 2>&1); then
+  local screen rc=0
+  screen=$(capture "$1" 2>&1) || rc=$?
+  if ((rc == 124 || rc == 137)); then
+    echo unresponsive
+    return 0
+  elif ((rc)); then
     if grep -qiE "can't find session|no server running|error connecting" <<<"$screen"; then
       echo "no agent"
     else

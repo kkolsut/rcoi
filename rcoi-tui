@@ -626,7 +626,7 @@ class UI:
         """How an AGENT state looks: waiting and asking stand out - your turn."""
         return {"working": self.c("running"), "running": self.c("running"), "starting": self.c("running"),
                 "waiting": self.c("frozen") | curses.A_BOLD, "asking": self.c("warn") | curses.A_BOLD,
-                "no agent": self.c("err") | curses.A_BOLD, "frozen": self.c("frozen")}.get(state, self.c("dim"))
+                "no agent": self.c("err") | curses.A_BOLD, "unresponsive": self.c("err") | curses.A_BOLD, "frozen": self.c("frozen")}.get(state, self.c("dim"))
 
     # -------------------------------------------------------------- drawing
     def put(self, y, x, text, attr=0, width=None):
