@@ -44,7 +44,7 @@ its own clone (`new` pushes main first, `done`/`drop` also delete
 | Key | Does | Key | Does |
 |---|---|---|---|
 | `R` | pick a repo | `A` | one repo / all repos |
-| `Enter`, `a` | attach (detach: Ctrl+B, d) | `n` | new task (`--bg`, optional prompt) |
+| `Enter`, `a` | attach (detach: Ctrl+B, d) | `n` | new task (a form, below) |
 | `s` | send text to the agent | `u` | start a session (restarts a dead one) |
 | `x` | stop the session | `w` | the agent's uncommitted changes |
 | `c` | commit them on the host | `d` / `l` | diff / log in your pager |
@@ -53,6 +53,45 @@ its own clone (`new` pushes main first, `done`/`drop` also delete
 | `D` | done (merged only) | `X` | drop (asks first) |
 | `y` | sync main to the host | `v`, Space | the agent's screen, whole window (Tab: changes) |
 | `r` | refresh | `?` | help |
+| `N` | the task's prompts and the agent's notes | `o` | output of past commands |
+
+### New task
+
+`n` opens a form:
+
+```
+ new task   host: you@agent-host
+   project   myrepo     on the agent host   ~/Projects/myrepo
+   name      fix-login
+   profile   claude-opus   from the host's ~/.coi/profiles
+   research  [x]   open internet access: starts claude-opus-research
+   prompt    3 lines, 212 chars   Enter/e: $EDITOR   i: one line here
+             │ Fix the login bug: ...
+
+   ▶ start
+
+   runs: git agent new fix-login --profile claude-opus-research --bg -p '<prompt>'
+```
+
+- **project**: every git repo one or two levels below the `RCOI_TUI_ROOTS`
+  folders (default `~/Projects`, `~/src`, `~/code`), plus the repos on the
+  agent host. `●` marks those already on the host. Picking one that isn't
+  there yet runs `git agent init` in it (after asking), or `git agent connect`
+  when the host has a repo of that name already. A repo that's only on the
+  host (no local clone) starts with `rcoi task new`.
+- **profile**: the host's profiles, read with `coi profile list`. A profile
+  `P-research` is `P`'s mirror with open internet access, so it isn't listed on
+  its own: tick **research** (Space) to start `P-research` instead of `P`
+  (`research` for the default profile). The list notes "(research
+  available)" next to each profile that has one; for the others the checkbox
+  is disabled (`[-]`).
+- **prompt**: Enter (or `e`) edits it in `$VISUAL` / `$EDITOR` (else nano or
+  vi); `i` types one line in place. Newlines are kept: coi-task pastes
+  multi-line prompts into the agent instead of typing them.
+
+The prompt, and everything sent later, is kept on the host in
+`~/.coi/tasks/<repo>/<task>/`, with the agent's own notes. `N` shows them. See
+[Task records](reference.md#task-records-prompts-notes-transcripts).
 
 AGENT is what the agent is doing, from `rcoi task list` (see
 [See progress](workflow.md#3-see-progress)): **waiting** (bold) and **asking** are your

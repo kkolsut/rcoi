@@ -62,6 +62,7 @@ each task, e.g.:
 | `waiting` | its turn ended: it's done, or wants a reply. With `work: …, clean` and commits, it's usually finished |
 | `asking` | a question or approval on screen: answer it with `rcoi task attach` |
 | `no agent` | the container runs, but the agent's tmux session is gone (it exited, or killed the tmux server): `rcoi task stop`, then start it again |
+| `unresponsive` | the container didn't answer within 10 s (`COI_TASK_CAPTURE_TIMEOUT`): usually stuck at its memory limit, or the VM is overloaded. Look at it with `incus info`/`top` on the host; `rcoi task stop` frees it |
 | `starting` | none of these yet |
 
 It reads the bottom of each agent's screen (Claude and Codex), all sessions at

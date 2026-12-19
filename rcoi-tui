@@ -25,7 +25,8 @@ Keys (? inside the UI shows them too):
   j/k, arrows    select                    v, Space   the agent's screen, whole window
   Tab            its changes (commits, diffstat), whole window
   R              pick a repo               A          one repo / all repos
-  Enter, a       attach (Ctrl+B, d)        n          new task (--bg, optional prompt)
+  Enter, a       attach (Ctrl+B, d)        n          new task: project, profile, prompt
+  N              the task's prompts and the agent's notes (~/.coi/tasks on the host)
   s              send text to the agent    u          start a session (restarts a dead one)
   x              stop the session          w          the agent's uncommitted changes
   c              commit them on the host   d / l      diff / log in your pager
@@ -42,6 +43,12 @@ AGENT is what the agent is doing (coi-task reads its screen, Claude or Codex):
   no agent   the container runs but the agent's tmux session is gone
              (it exited, or killed its tmux server): u restarts it
   starting, stopped, frozen          (frozen: paused by Coi's monitor)
+New task (n): a form. project lists the repos below the RCOI_TUI_ROOTS folders
+and on the host (● = on the agent host); picking one that isn't there yet runs
+git agent init (or connect) in it. profile lists the host's profiles (coi
+profile list); research starts the profile's -research mirror instead (open
+internet access). The prompt is edited in $VISUAL / $EDITOR (i: one line).
+
 WIP is the number of uncommitted files in its worktree on the host (w shows
 them, c commits them). With an older coi-task on the host, AGENT shows the
 session state only (running): update it with ./install.sh.
@@ -60,7 +67,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rcoi", "host")
 REMOTE = os.environ.get("AGENTVM_REMOTE", "agentvm")
-BASE = os.environ.get("AGENTVM_BASE", "main")
+BASE_ENV = os.environ.get("AGENTVM_BASE", "")
 LIST_INTERVAL = 15          # seconds between full refreshes
 STATUS_SECS = float(os.environ.get("RCOI_TUI_STATUS_SECS", 8))   # how long "done" messages stay (errors stay until a key is pressed)
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -101,6 +108,26 @@ def git_out(*args, cwd=None):
     return out.strip() if rc == 0 else ""
 
 
+def detect_base(path):
+    """The branch tasks start from, as git agent picks it: $AGENTVM_BASE, else
+    'git config agent.base', else origin's HEAD if that's main or master and
+    exists here, else main, else master."""
+    if BASE_ENV:
+        return BASE_ENV
+    b = git_out("config", "--get", "agent.base", cwd=path)
+    if b:
+        return b
+    has = lambda b: git("rev-parse", "-q", "--verify", "refs/heads/" + b, cwd=path)[0] == 0
+    b = git_out("symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", cwd=path)
+    b = b[len("origin/"):] if b.startswith("origin/") else b
+    if b in ("main", "master") and has(b):
+        return b
+    for b in ("main", "master"):
+        if has(b):
+            return b
+    return "main"
+
+
 def host_repo(path):
     """The repo's name on the agent host (its agentvm remote is host:src/<name>), or ""."""
     url = git_out("remote", "get-url", REMOTE, cwd=path)
@@ -127,11 +154,9 @@ def roots(here_top):
     return out
 
 
-def find_clones(dirs, here_top=None):
-    """{host repo name: local path} for the repos with an agentvm remote,
-    one or two levels below each of dirs. The current repo wins a tie."""
-    found = {}
-    cands = [here_top] if here_top else []
+def repo_dirs(dirs):
+    """The git repos one or two levels below each of dirs."""
+    cands = []
     for d in dirs:
         for sub in sorted(os.listdir(d)):
             p = os.path.join(d, sub)
@@ -145,30 +170,105 @@ def find_clones(dirs, here_top=None):
                           if os.path.exists(os.path.join(p, s, ".git"))]
             except OSError:
                 pass
-    for p in cands:
+    return cands
+
+
+def find_clones(dirs, here_top=None):
+    """{host repo name: local path} for the repos with an agentvm remote,
+    one or two levels below each of dirs. The current repo wins a tie."""
+    found = {}
+    for p in ([here_top] if here_top else []) + repo_dirs(dirs):
         name = host_repo(p)
         if name and name not in found:
             found[name] = p
     return found
 
 
-def compare_base(path, local):
-    """Local main vs the host's main: (same|ahead|behind|diverged|unknown, note)."""
-    rc, out = git("ls-remote", "-q", REMOTE, "refs/heads/" + BASE, cwd=path)
+class Project:
+    """A repo a new task can go to: a local repo and/or one on the agent host.
+    state: "host"    has the agentvm remote: git agent new
+           "init"    not on the host yet: git agent init first
+           "connect" on the host already (from another machine): git agent connect first
+           "remote"  on the host, no local clone: rcoi task new"""
+
+    def __init__(self, name, path, state):
+        self.name, self.path, self.state = name, path, state
+
+    NOTE = {"host": "on the agent host", "init": "not on the host: git agent init",
+            "connect": "on the host, not linked here: git agent connect",
+            "remote": "on the host only (no local clone): rcoi task new"}
+
+    @property
+    def note(self):
+        return self.NOTE[self.state]
+
+
+def projects(dirs, clones, host_repos):
+    """Every local repo below dirs (by name; one with an agentvm remote is named
+    after its repo on the host) and every repo on the host, sorted by name."""
+    out, seen = {}, set()
+    for name, path in clones.items():
+        out[name] = Project(name, path, "host")
+        seen.add(os.path.realpath(path))
+    for p in repo_dirs(dirs):
+        if os.path.realpath(p) in seen:
+            continue
+        seen.add(os.path.realpath(p))
+        name = host_repo(p)
+        if name:
+            out.setdefault(name, Project(name, p, "host"))
+            continue
+        name = os.path.basename(p)
+        if name not in out:
+            out[name] = Project(name, p, "connect" if name in host_repos else "init")
+    for name in host_repos:
+        out.setdefault(name, Project(name, "", "remote"))
+    return sorted(out.values(), key=lambda p: p.name.lower())
+
+
+def parse_profiles(text):
+    """Profile names from `coi profile list` (first column, after the header)."""
+    names = []
+    for line in text.splitlines():
+        w = line.split()
+        if w and w[0] != "NAME" and valid_name(w[0]) and w[0] not in names:
+            names.append(w[0])
+    return names
+
+
+RESEARCH = "-research"
+
+
+def profile_choices(names):
+    """[(profile, its research variant or "")]: "" is the default profile, whose
+    research variant is "research"; P-research is P's (open internet) mirror and
+    isn't listed on its own."""
+    have = set(names)
+    out = [("", "research" if "research" in have else "")]
+    for n in names:
+        if n in ("default", "research") or (n.endswith(RESEARCH) and n[:-len(RESEARCH)] in have):
+            continue
+        out.append((n, n + RESEARCH if n + RESEARCH in have else ""))
+    return out
+
+
+def compare_base(path, local, base):
+    """Local base branch (main or master) vs the host's: (same|ahead|behind|diverged|unknown, note)."""
+    rc, out = git("ls-remote", "-q", REMOTE, "refs/heads/" + base, cwd=path)
     host = out.split()[0] if rc == 0 and out.strip() else ""
     if not host:
-        return "unknown", "no %s on the agent host" % BASE
+        return "unknown", "no %s on the agent host" % base
     if not local:
-        return "unknown", "no local %s" % BASE
+        return "unknown", "no local %s" % base
     if host == local:
-        return "same", "%s in sync" % BASE
+        return "same", "%s in sync" % base
     known = git("cat-file", "-e", host + "^{commit}", cwd=path)[0] == 0
     if known and git("merge-base", "--is-ancestor", host, local, cwd=path)[0] == 0:
         n = git_out("rev-list", "--count", "%s..%s" % (host, local), cwd=path)
-        return "ahead", "%s: %s commit(s) not on the host (y: sync)" % (BASE, n)
+        return "ahead", "%s: %s commit(s) not on the host (y: sync)" % (base, n)
     if known and git("merge-base", "--is-ancestor", local, host, cwd=path)[0] == 0:
-        return "behind", "%s is behind the host's" % BASE
-    return "diverged", "%s differs from the host's" % BASE
+        return "behind", "%s is behind the host's" % base
+    return "diverged", "%s differs from the host's" % base
 
 
 # The agents' own interface on their screen (boxes, prompts, footers, key hints),
@@ -303,6 +403,7 @@ class Model:
         self.tasks = []                 # every repo's tasks; visible() filters by view
         self.repos = []                 # repos on the host, and ones with a local clone
         self.bases = {}                 # repo -> (state, note): local main vs the host's
+        self.base_names = {}            # repo -> its base branch (main or master)
         self.list_error = ""
         self.old_host = False           # coi-task on the host reports no agent states (too old)
         self.refreshing = False
@@ -319,6 +420,12 @@ class Model:
         self.selected = None            # key of the selected task (set by the UI)
         self.preview_lines = 40         # screen lines to fetch (more in the full view)
         self.preview = "screen"         # full view: "screen" or "changes"
+        self.profiles = None            # profile names on the host (coi profile list), once loaded
+        self.roots = []                 # where local repos are looked for (new task: projects)
+
+    def base(self, repo):
+        """The repo's base branch (main or master), as last seen by refresh."""
+        return self.base_names.get(repo) or BASE_ENV or "main"
 
     def visible(self):
         return [t for t in self.tasks if self.view is None or t.repo == self.view]
@@ -332,13 +439,14 @@ class Model:
         tasks, repos = parse_task_list(out) if rc == 0 else ({}, [])
         err = "" if rc == 0 else (clean(out.strip().splitlines()[-1]) if out.strip() else "rcoi task list failed")
 
-        bases = {}
+        bases, base_names = {}, {}
         for repo, path in sorted(self.clones.items()):
+            base = base_names[repo] = detect_base(path)
             git("fetch", "-q", "--prune", REMOTE, cwd=path)
             fmt = "%(refname:lstrip=4)%09%(committerdate:relative)%09%(subject)"
             refs = git_out("for-each-ref", "--sort=-committerdate", "--format=" + fmt,
                            "refs/remotes/%s/agent/" % REMOTE, cwd=path)
-            local_base = git_out("rev-parse", "-q", "--verify", "refs/heads/" + BASE, cwd=path)
+            local_base = git_out("rev-parse", "-q", "--verify", "refs/heads/" + base, cwd=path)
             for line in refs.splitlines():
                 name, updated, subject = (line.split("\t", 2) + ["", ""])[:3]
                 t = tasks.get((repo, name))
@@ -351,7 +459,7 @@ class Model:
                                      "%s...%s" % (local_base, t.ref), cwd=path).split()
                     if len(counts) == 2:
                         t.behind, t.ahead = int(counts[0]), int(counts[1])
-            bases[repo] = compare_base(path, local_base)
+            bases[repo] = compare_base(path, local_base, base)
             for name in git_out("for-each-ref", "--format=%(refname:lstrip=3)", "refs/heads/review/", cwd=path).split():
                 t = tasks.get((repo, name))
                 if t is not None:
@@ -369,6 +477,7 @@ class Model:
             # A newer coi-task adds "work:" to every task line; none at all means an old one.
             self.old_host = rc == 0 and bool(tasks) and not any("   work: " in l for l in out.splitlines())
             self.bases = bases
+            self.base_names = base_names
             self.refreshing = False
             self.refreshed_at = time.time()
 
@@ -382,12 +491,24 @@ class Model:
         elif not sha:
             lines = ["(no agent/%s branch fetched in %s)" % (t.name, t.clone)]
         else:
-            log = git_out("log", "--format=%h %s (%cr)", "%s..%s" % (BASE, sha), cwd=t.clone)
-            stat = git_out("diff", "--stat", "%s...%s" % (BASE, sha), cwd=t.clone)
-            lines = ["commits not in %s:" % BASE] + (log.splitlines() or ["  (none)"])
+            base = self.base(t.repo)
+            log = git_out("log", "--format=%h %s (%cr)", "%s..%s" % (base, sha), cwd=t.clone)
+            stat = git_out("diff", "--stat", "%s...%s" % (base, sha), cwd=t.clone)
+            lines = ["commits not in %s:" % base] + (log.splitlines() or ["  (none)"])
             lines += [""] + (stat.splitlines() or ["(no changes)"])
         self.changes[key] = lines
         return lines
+
+    def load_profiles(self):
+        """The host's profiles (coi profile list); [] if that fails."""
+        rc, out = run(RCOI + ["profile", "list"], timeout=30)
+        names = parse_profiles(out) if rc == 0 else []
+        with self.lock:
+            self.profiles = names
+            if rc != 0:
+                self.log.append("$ rcoi profile list   [exit %d]" % rc)
+                self.log.extend("  " + clean(l) for l in out.splitlines())
+        return names
 
     # -------------------------------------------------------------- loops
     def list_loop(self):
@@ -430,18 +551,18 @@ class Model:
             self.wake_peek.clear()
 
     # -------------------------------------------------------------- actions
-    def start_action(self, label, cmds, cwd=None):
+    def start_action(self, label, cmds, cwd=None, on_ok=None):
         """Run cmds one after another in the background (stop at the first failure),
-        in cwd (a repo's clone, for git agent)."""
+        in cwd (a repo's clone, for git agent); then on_ok() if they all worked."""
         with self.lock:
             if self.action:
                 self.status, self.status_ok = "busy: %s" % self.action, False
                 return
             self.action = label
             self.status, self.status_ok = label + " ...", True
-        threading.Thread(target=self._action, args=(label, cmds, cwd), daemon=True).start()
+        threading.Thread(target=self._action, args=(label, cmds, cwd, on_ok), daemon=True).start()
 
-    def _action(self, label, cmds, cwd):
+    def _action(self, label, cmds, cwd, on_ok=None):
         ok, last = True, ""
         for cmd in cmds:
             rc, out = run(cmd, cwd=cwd)
@@ -454,6 +575,8 @@ class Model:
             if rc != 0:
                 ok = False
                 break
+        if ok and on_ok:
+            on_ok()
         with self.lock:
             self.action = None
             self.status_ok = ok
@@ -503,7 +626,7 @@ class UI:
         """How an AGENT state looks: waiting and asking stand out - your turn."""
         return {"working": self.c("running"), "running": self.c("running"), "starting": self.c("running"),
                 "waiting": self.c("frozen") | curses.A_BOLD, "asking": self.c("warn") | curses.A_BOLD,
-                "no agent": self.c("err") | curses.A_BOLD, "frozen": self.c("frozen")}.get(state, self.c("dim"))
+                "no agent": self.c("err") | curses.A_BOLD, "unresponsive": self.c("err") | curses.A_BOLD, "frozen": self.c("frozen")}.get(state, self.c("dim"))
 
     # -------------------------------------------------------------- drawing
     def put(self, y, x, text, attr=0, width=None):
@@ -651,7 +774,7 @@ class UI:
                     items += [("p", "pull"), ("P", "push")]
             if t.worktree:
                 items += [("w", "wip")]
-            items += [("X", "drop")]
+            items += [("N", "notes"), ("X", "drop")]
         items += [("n", "new"), ("R", "repo"), ("A", "one repo" if m.view is None else "all repos"),
                   ("o", "output")]
         return items
@@ -732,7 +855,7 @@ class UI:
                 self.scr.erase()
                 title = " %s · %s · %s " % (t.name, t.state,
                                             "live screen (every %gs)" % self.interval if mode == "screen"
-                                            else "changes: agent/%s vs %s" % (t.name, BASE))
+                                            else "changes: agent/%s vs %s" % (t.name, m.base(t.repo)))
                 self.put(0, 0, title.ljust(w), curses.A_REVERSE | curses.A_BOLD)
                 if mode == "changes":
                     top = max(0, min(top, len(lines) - body))
@@ -887,39 +1010,325 @@ class UI:
             return False
         return True
 
+    # ------------------------------------------------------------ new task
     def act_new(self):
+        """The new-task form: project, name, profile (+ research), prompt."""
         m = self.m
         cur = self.current()
-        repo = m.view
-        if repo is None:
-            repo = self.choose("new task in which repo?", m.repos, cur.repo if cur else m.here)
-            if not repo:
+        with m.lock:
+            host_repos = list(m.repos)
+            clones = dict(m.clones)
+        projs = projects(m.roots, clones, host_repos)
+        want = m.view or (cur.repo if cur else m.here)
+        f = {"project": next((p for p in projs if p.name == want), None),
+             "name": "", "profile": "", "research": False, "prompt": ""}
+        rows = ["project", "name", "profile", "research", "prompt", "start"]
+        sel = 0 if f["project"] is None else 1
+        while True:
+            self.draw_form(f, rows[sel])
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            with m.lock:
+                if not m.action and not m.status_ok:
+                    m.status, m.status_ok = "", True
+            row = rows[sel]
+            if ch in ("\x1b", "\x07"):
                 return
-        if not valid_name(repo):
-            return self.notify("bad repo name: %s" % repo)
-        name = self.ask("new task in %s, name: " % repo)
+            if ch in ("j", curses.KEY_DOWN, "\t"):
+                sel = (sel + 1) % len(rows)
+            elif ch in ("k", curses.KEY_UP, curses.KEY_BTAB):
+                sel = (sel - 1) % len(rows)
+            elif ch == " ":
+                self.form_research(f)
+            elif ch == "e" and row == "prompt":
+                self.form_prompt(f, editor=True)
+            elif ch == "i" and row == "prompt":
+                self.form_prompt(f, editor=False)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if row == "project":
+                    p = self.pick_project(projs, f["project"])
+                    if p is not None:
+                        f["project"] = p
+                        sel = 1
+                elif row == "name":
+                    name = self.ask("task name (letters, digits, . _ -): ", f["name"])
+                    if name is not None:
+                        f["name"] = name.strip()
+                        sel = 2
+                elif row == "profile":
+                    self.form_profile(f)
+                elif row == "research":
+                    self.form_research(f)
+                elif row == "prompt":
+                    self.form_prompt(f, editor=True)
+                elif self.form_start(f):
+                    return
+
+    def form_command(self, f):
+        """(cmd, cwd) the form would run, or (None, reason)."""
+        p, name = f["project"], f["name"]
+        if p is None:
+            return None, "pick a project"
         if not name:
-            return
+            return None, "give the task a name"
         if not valid_name(name):
-            return self.notify("bad task name: %s (letters, digits, . _ -)" % name)
-        if any(t.key == (repo, name) for t in m.tasks):
-            return self.notify("%s already exists (u: start it, s: send to it)" % name)
-        profile = self.ask("profile (empty: the default): ")
-        if profile is None:
-            return
-        profile = profile.strip()
-        if profile and not valid_name(profile):
-            return self.notify("bad profile name: %s" % profile)
-        prompt = self.ask("prompt (empty: just start it): ")
-        if prompt is None:
-            return
-        opts = (["--profile", profile] if profile else []) + ["--bg"] + (["-p", prompt] if prompt.strip() else [])
-        clone = m.clones.get(repo)
-        if clone:
-            cmd = GIT_AGENT + ["new", name] + opts       # pushes main first if it's ahead
+            return None, "bad task name: %s (letters, digits, . _ -)" % name
+        if any(t.key == (p.name, name) for t in self.m.tasks):
+            return None, "%s/%s already exists" % (p.name, name)
+        prof = self.resolved_profile(f)
+        prompt = f["prompt"].strip()
+        opts = (["--profile", prof] if prof else []) + ["--bg"] + (["-p", prompt] if prompt else [])
+        if p.state == "remote":
+            return RCOI + ["task", "new", p.name, name] + opts, None
+        return GIT_AGENT + ["new", name] + opts, p.path      # pushes main first if it's ahead
+
+    def resolved_profile(self, f):
+        """The profile to start with: the research variant when that's ticked."""
+        if f["research"]:
+            return self.research_of(f["profile"]) or f["profile"]
+        return f["profile"]
+
+    def research_of(self, profile):
+        if self.m.profiles is None:
+            return ""
+        return dict(profile_choices(self.m.profiles)).get(profile, "")
+
+    def draw_form(self, f, row):
+        m, scr = self.m, self.scr
+        scr.erase()
+        h, w = scr.getmaxyx()
+        self.put(0, 0, (" new task   host: %s" % (m.host or "<not set>")).ljust(w), curses.A_REVERSE | curses.A_BOLD)
+        p = f["project"]
+        research = self.research_of(f["profile"])
+        if research:
+            rnote = "open internet access: starts %s" % research
+        elif m.profiles is None:
+            rnote = "not available (reading the host's profiles...)"
         else:
-            cmd = RCOI + ["task", "new", repo, name] + opts
-        m.start_action("new %s" % name, [cmd], cwd=clone)
+            rnote = "not available for %s (no %s profile on the host)" % (
+                f["profile"] or "the default profile", (f["profile"] + RESEARCH) if f["profile"] else "research")
+        prompt_lines = f["prompt"].splitlines()
+        fields = [
+            ("project", p.name if p else "(Enter: pick one)",
+             ("%s   %s" % (p.note, p.path.replace(os.path.expanduser("~"), "~", 1))) if p else ""),
+            ("name", f["name"] or "(Enter: type it)", ""),
+            ("profile", f["profile"] or "(default)", "from the host's ~/.coi/profiles"),
+            ("research", "[x]" if f["research"] else ("[ ]" if research else "[-]"), rnote),
+            ("prompt", ("%d line%s, %d chars" % (len(prompt_lines), "" if len(prompt_lines) == 1 else "s",
+                                                  len(f["prompt"]))) if f["prompt"].strip() else "(none: just start it)",
+             "Enter/e: $EDITOR   i: one line here"),
+        ]
+        y = 2
+        for key, val, note in fields:
+            attr = curses.A_REVERSE if key == row else 0
+            if key == "research" and not research:
+                attr |= self.c("dim")           # disabled: no research profile for this one
+            self.put(y, 2, " %-9s %s " % (key, val), attr | (curses.A_BOLD if key == row else 0))
+            self.put(y, 4 + 10 + len(val) + 2, note, self.c("dim"))
+            y += 1
+        for l in prompt_lines[:max(0, h - 16)]:
+            self.put(y, 14, "│ " + l, self.c("dim"))
+            y += 1
+        if len(prompt_lines) > max(0, h - 16):
+            self.put(y, 14, "│ ...", self.c("dim"))
+            y += 1
+        y += 1
+        self.put(y, 2, " ▶ start ", (curses.A_REVERSE | curses.A_BOLD) if row == "start" else curses.A_BOLD)
+        cmd, why = self.form_command(f)
+        y += 2
+        if cmd is None:
+            self.put(y, 2, why, self.c("warn"))
+        else:
+            pre = {"init": "git agent init", "connect": "git agent connect"}.get(p.state)
+            if pre:
+                self.put(y, 2, "first: %s   (in %s)" % (pre, p.path), self.c("dim"))
+                y += 1
+            short = list(cmd)
+            if "-p" in short:
+                short[short.index("-p") + 1] = "<prompt>"
+            self.put(y, 2, "runs: " + shown(short), self.c("dim"))
+        st = self.status_text()
+        if st:
+            self.put(h - 2, 0, " " + st, curses.A_BOLD if m.status_ok else self.c("err") | curses.A_BOLD)
+        self.draw_keys(h - 1, w, [("j/k", "move"), ("⏎", "change"), ("Space", "research"), ("e", "editor")],
+                       tail=[("Esc", "cancel")])
+        scr.refresh()
+
+    def pick_project(self, projs, current):
+        if not projs:
+            self.notify("no repos found in %s (RCOI_TUI_ROOTS)" % ", ".join(self.m.roots) or "-")
+            return None
+        rows = [(p, "%-26s %s" % (p.name, p.note), 0 if p.state == "host" else self.c("dim")) for p in projs]
+        p = self.pick("new task in which project?  (●: on the agent host)", rows, current,
+                      mark=lambda p: "●" if p.state in ("host", "remote") else " ")
+        if p is None or p.state not in ("init", "connect"):
+            return p
+        # Not on the host yet: set it up now (git agent init / connect).
+        if not valid_name(p.name):
+            self.notify("%s: the folder name isn't a usable repo name (letters, digits, . _ -)" % p.name)
+            return None
+        verb = p.state
+        if not self.confirm("%s is not on the agent host yet. run git agent %s in %s?" % (p.name, verb, p.path)):
+            return None
+        if not self.run_now("git agent %s %s" % (verb, p.name), GIT_AGENT + [verb], cwd=p.path):
+            return None
+        with self.m.lock:
+            self.m.clones[p.name] = p.path
+            if p.name not in self.m.repos:
+                self.m.repos = sorted(self.m.repos + [p.name])
+        self.m.wake_list.set()
+        p.state = "host"
+        return p
+
+    def run_now(self, label, cmd, cwd=None):
+        """Run cmd and wait for it (the screen says so); logs it like an action."""
+        if self.m.action:
+            self.notify("busy: %s" % self.m.action)
+            return False
+        self.notify(label + " ...", True)
+        self.draw()
+        rc, out = run(cmd, cwd=cwd, timeout=600)
+        lines = [clean(l) for l in out.splitlines()]
+        last = next((l for l in reversed(lines) if l.strip()), "")
+        with self.m.lock:
+            self.m.log.append(("(%s) " % cwd if cwd else "") + "$ " + shown(cmd) + ("" if rc == 0 else "   [exit %d]" % rc))
+            self.m.log.extend("  " + l for l in lines)
+        self.notify(("%s: done" % label if rc == 0 else "%s failed" % label) + (" - " + last if last else "")
+                    + "  (o: output)", rc == 0)
+        return rc == 0
+
+    def form_profile(self, f):
+        m = self.m
+        if m.profiles is None:
+            self.notify("reading the profiles on the host ...", True)
+            self.draw_form(f, "profile")
+            m.load_profiles()
+            self.notify("", True)
+        if not m.profiles:
+            name = self.ask("couldn't list the host's profiles (o: output); profile name (empty: default): ",
+                            f["profile"])
+            if name is not None and (not name.strip() or valid_name(name.strip())):
+                f["profile"] = name.strip()
+            return
+        rows = [(n, "%-24s %s" % (n or "(default)", "(research available)" if r else ""), 0)
+                for n, r in profile_choices(m.profiles)]
+        got = self.pick("profile  (from the host; research: the checkbox in the form)", rows, f["profile"])
+        if got is not None:
+            f["profile"] = got
+            if f["research"] and not self.research_of(got):
+                f["research"] = False
+                self.notify("research is not available for %s: unticked" % (got or "the default profile"))
+
+    def form_research(self, f):
+        if self.m.profiles is None:
+            self.m.load_profiles()
+        if self.research_of(f["profile"]):
+            f["research"] = not f["research"]
+        else:                                   # disabled
+            f["research"] = False
+            self.notify("research is not available for %s" % (f["profile"] or "the default profile"))
+
+    def form_prompt(self, f, editor=True):
+        if editor:
+            text = self.edit_text(f["prompt"])
+        else:
+            text = self.ask("prompt: ", f["prompt"].replace("\n", " "))
+        if text is not None:
+            f["prompt"] = text.strip()
+
+    def form_start(self, f):
+        cmd, why = self.form_command(f)
+        if cmd is None:
+            self.notify(why)
+            return False
+        p = f["project"]
+        if p.state in ("init", "connect"):        # set up when picked; this is a fallback
+            if not self.run_now("git agent %s %s" % (p.state, p.name), GIT_AGENT + [p.state], cwd=p.path):
+                return False
+            p.state = "host"
+        if p.state == "host":
+            with self.m.lock:
+                self.m.clones.setdefault(p.name, p.path)
+        self.m.start_action("new %s" % f["name"], [cmd], cwd=p.path or None)
+        return True
+
+    def edit_text(self, text):
+        """text, edited in $VISUAL / $EDITOR (else nano, vim or vi); None if the
+        editor failed. Without any editor: one line in the status line."""
+        ed = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+        if not ed:
+            ed = next((e for e in ("nano", "vim", "vi") if shutil.which(e)), "")
+        if not ed:
+            return self.ask("prompt (no $EDITOR): ", text.replace("\n", " "))
+        import shlex
+        fd, path = tempfile.mkstemp(prefix="rcoi-prompt-", suffix=".md")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(text + ("\n" if text else ""))
+            curses.def_prog_mode()
+            curses.endwin()
+            try:
+                rc = subprocess.call(shlex.split(ed) + [path])
+            except OSError as e:
+                rc = 127
+                print(e)
+            curses.reset_prog_mode()
+            self.scr.refresh()
+            if rc != 0:
+                self.notify("%s exited with %d: prompt unchanged" % (ed, rc))
+                return None
+            with open(path) as fh:
+                return fh.read()
+        finally:
+            os.unlink(path)
+
+    def pick(self, title, rows, current=None, mark=None):
+        """Pick a value from rows [(value, label, attr)] (j/k, Enter; Esc cancels;
+        type to jump); None if cancelled."""
+        values = [r[0] for r in rows]
+        sel = values.index(current) if current in values else 0
+        while True:
+            h, w = self.scr.getmaxyx()
+            self.scr.erase()
+            self.put(0, 0, (" %s " % title).ljust(w), curses.A_REVERSE | curses.A_BOLD)
+            body = h - 2
+            top = max(0, sel - body + 1)
+            for i, (v, label, attr) in enumerate(rows[top:top + body]):
+                line = ("%s %s" % (mark(v), label)) if mark else label
+                self.put(1 + i, 1, (" " + line).ljust(w - 2), curses.A_REVERSE if top + i == sel else attr)
+            self.put(h - 1, 1, "j/k select   Enter choose   Esc cancel   type to jump", self.c("dim"))
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                return values[sel]
+            if ch in ("\x1b", "q"):
+                return None
+            if ch in ("j", curses.KEY_DOWN):
+                sel = min(sel + 1, len(rows) - 1)
+            elif ch in ("k", curses.KEY_UP):
+                sel = max(sel - 1, 0)
+            elif ch in (curses.KEY_NPAGE,):
+                sel = min(sel + body, len(rows) - 1)
+            elif ch in (curses.KEY_PPAGE,):
+                sel = max(sel - body, 0)
+            elif isinstance(ch, str) and ch.isprintable():
+                nxt = [i for i, r in enumerate(rows) if r[1].lstrip("( ").lower().startswith(ch.lower())]
+                if nxt:
+                    sel = next((i for i in nxt if i > sel), nxt[0])
+
+    def act_notes(self, t):
+        self.notify("notes %s ..." % t.name, True)
+        self.draw()
+        cmd = RCOI + ["task", "notes", t.repo, t.name]
+        rc, out = run(cmd, timeout=60)
+        lines = [clean(l) for l in out.splitlines()] or ["(nothing)"]
+        self.notify("" if rc == 0 else "notes %s failed (exit %d; coi-task on the host too old?)" % (t.name, rc), rc == 0)
+        self.view("prompts and notes of %s (%s)" % (t.name, shown(cmd)), lines)
 
     def act_restart(self, t):
         if self.confirm("%s's agent is gone (container %s still up). restart it?" % (t.name, t.session[0])):
@@ -980,8 +1389,8 @@ class UI:
             repo = m.view or (cur.repo if cur else None)
             if not repo or repo not in m.clones:
                 return self.notify("no local clone of %s found" % repo if repo else "no repo selected")
-            if self.confirm("push %s's local %s to the agent host?" % (repo, BASE)):
-                m.start_action("sync %s %s" % (repo, BASE), [GIT_AGENT + ["sync"]], cwd=m.clones[repo])
+            if self.confirm("push %s's local %s to the agent host?" % (repo, m.base(repo))):
+                m.start_action("sync %s %s" % (repo, m.base(repo)), [GIT_AGENT + ["sync"]], cwd=m.clones[repo])
             return
         t = self.need_task()
         if t is None:
@@ -1005,6 +1414,8 @@ class UI:
                 m.start_action("try %s" % t.name, [GIT_AGENT + ["try", t.name]], cwd=t.clone)
         elif ch == "w":
             self.act_wip(t)
+        elif ch == "N":
+            self.act_notes(t)
         elif ch == "c":
             if not t.worktree:
                 return self.notify("no worktree for %s on the host" % t.name)
@@ -1023,11 +1434,11 @@ class UI:
             if ch == "P":
                 if self.confirm("push review/%s to agent/%s on the host?" % (t.name, t.name)):
                     m.start_action("push %s" % t.name, [GIT_AGENT + ["push", t.name]], cwd=t.clone)
-            elif self.confirm("merge local %s into review/%s and push it to the agent?" % (BASE, t.name)):
+            elif self.confirm("merge local %s into review/%s and push it to the agent?" % (m.base(t.repo), t.name)):
                 m.start_action("update %s" % t.name, [GIT_AGENT + ["update", t.name]], cwd=t.clone)
         elif ch == "m":
             ahead = "" if t.ahead is None else " (+%d)" % t.ahead
-            if self.need_local(t) and self.confirm("merge agent/%s%s into local %s?" % (t.name, ahead, BASE)):
+            if self.need_local(t) and self.confirm("merge agent/%s%s into local %s?" % (t.name, ahead, m.base(t.repo))):
                 m.start_action("merge %s" % t.name, [GIT_AGENT + ["merge", t.name]], cwd=t.clone)
         elif ch == "D":
             local = bool(t.clone)
@@ -1038,7 +1449,7 @@ class UI:
                 m.start_action("done %s" % t.name, [cmd], cwd=t.clone or None)
         elif ch == "X":
             local = bool(t.clone)
-            lost = "" if t.ahead is None else " (%d commit(s) not in %s)" % (t.ahead, BASE)
+            lost = "" if t.ahead is None else " (%d commit(s) not in %s)" % (t.ahead, m.base(t.repo))
             mine = " and review/%s in %s" % (t.name, os.path.basename(t.clone)) if local and t.review else ""
             if self.confirm("DROP %s%s: discard its branch, worktree and session%s?" % (t.name, lost, mine)):
                 cmd = GIT_AGENT + ["drop", t.name, "-y"] if local else RCOI + ["task", "drop", t.repo, t.name, "-y"]
@@ -1214,8 +1625,10 @@ def main(argv):
 
     cleanup = ssh_mux() if mux else None
     model = Model(host, here, clones, all_repos)
+    model.roots = roots(top)
     threading.Thread(target=model.list_loop, daemon=True).start()
     threading.Thread(target=model.peek_loop, args=(interval,), daemon=True).start()
+    threading.Thread(target=model.load_profiles, daemon=True).start()
 
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")

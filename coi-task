@@ -2,7 +2,8 @@
 # coi-task - run AI agents in Coi containers, one git worktree + branch per task.
 # Repos live in ~/src; a task gets ~/src/<repo>-<task> on branch agent/<task>.
 #
-#   coi-task init   <repo>                 empty ~/src/<repo> that accepts pushes (run by `git agent init`)
+#   coi-task init   <repo> [branch]        empty ~/src/<repo> that accepts pushes to branch (default main;
+#                                          run by `git agent init`)
 #   coi-task new    <repo> <task> [--profile P] [mode]
 #                                          worktree ~/src/<repo>-<task> on agent/<task>, then start the agent
 #   coi-task shell  <repo> <task> [--profile P] [mode]
@@ -32,11 +33,23 @@
 #   coi-task drop   <repo> <task> [-y]     the same for unmerged work: discards it (asks first)
 #   coi-task list   [<repo>]               task worktrees, their sessions, what each agent is doing
 #                                          (agent: working | waiting | asking | no agent | starting)
-#                                          and its work (commits not in main, uncommitted files)
+#                                          and its work (commits not in main/master, uncommitted files)
 #   coi-task remove <repo> [-y]            drop every task, then delete ~/src/<repo> (run by `git agent remove`)
+#   coi-task notes  <repo> <task>          the task's record: its prompts, the agent's notes, transcripts
+#
+# Each task keeps a record in ~/.coi/tasks/<repo>/<task>/ (moved to
+# ~/.coi/tasks/<repo>/.archive/<task>-<date>/ by done/drop):
+#   task.json      repo, task, branch, worktree, profile, when it was created
+#   prompts/       every prompt given to the agent (new, start, send), one file each
+#   notes/         the agent's own notes: mounted read-write into its container at
+#                  /coi-notes, and the first prompt asks it to keep a work log there
+#                  (NOTES.md: plan, decisions, findings, progress)
+#   transcripts/   the agent's whole conversation (Claude/Codex .jsonl), copied out of
+#                  its container when coi-task stops it (stop, done, drop, restart)
+# COI_TASK_HOME moves it; COI_TASK_NOTES=0 turns the mount and the request off.
 #
 # Code arrives from the laptop over SSH (`git agent init` / `git agent sync`
-# push main here) and goes back the same way (`git agent list` fetches the
+# push main - or master - here) and goes back the same way (`git agent list` fetches the
 # agent/* branches); the agent host needs no GitHub credentials. From the laptop, run
 # any of this as `rcoi task ...` (and plain Coi commands as `rcoi ...`).
 set -euo pipefail
@@ -45,7 +58,13 @@ SRC="${COI_TASK_SRC:-$HOME/src}"
 CLAUDE_STATE="$HOME/.claude.json"
 READY_TIMEOUT="${COI_TASK_READY_TIMEOUT:-180}"
 TASK_REPO="" TASK_NAME=""   # set by new/shell for the hints background() prints
+SESSION_KIND=start          # how a prompt that starts a session is recorded: new | start
 COI=(coi)                   # coi, plus --profile P when the task has one
+PROFILE=""                  # the task's profile (use_profile)
+TASKS="${COI_TASK_HOME:-$HOME/.coi/tasks}"
+NOTES="${COI_TASK_NOTES:-1}"
+NOTES_MOUNT=/coi-notes      # where the task's notes/ appears in the agent's container
+NOTES_HINT="(Also keep a short work log for this task in $NOTES_MOUNT/NOTES.md - outside the repo, kept on the host: the plan, decisions and why, findings, what is done and what is left. Update it as you go; don't commit it.)"
 
 # Coi bind-mounts these read-only into every session and leaves empty
 # placeholders behind in the workspace. Untracked, they would end up in an
@@ -156,12 +175,19 @@ container() {   # the first one, or die
 # Type text into the session's tmux pane. Not `coi tmux send`: that puts the
 # text into a double-quoted shell string, so $(...) or `...` in a prompt would
 # run in the container. send-keys -l takes it literally, straight from argv.
-# Newlines would submit early, so they become spaces. -T: no pty, otherwise
-# incus passes the caller's TERM (e.g. xterm-kitty) and tmux rejects it.
+# A typed newline would submit early, so multi-line text is pasted instead
+# (tmux buffer, bracketed paste: Claude and Codex keep the newlines). -T: no
+# pty, otherwise incus passes the caller's TERM (e.g. xterm-kitty) and tmux
+# rejects it.
 tmux_send() {   # tmux_send <container> <text>
-  local ct=$1 text=${2//$'\n'/ }
+  local ct=$1 text=$2
   local target="=coi-$ct:"
-  incus exec -T "$ct" --user 1000 -- tmux send-keys -t "$target" -l -- "$text" </dev/null
+  if [[ $text == *$'\n'* ]]; then
+    printf '%s' "$text" | incus exec -T "$ct" --user 1000 -- tmux load-buffer -b coi-task -
+    incus exec -T "$ct" --user 1000 -- tmux paste-buffer -p -d -b coi-task -t "$target" </dev/null
+  else
+    incus exec -T "$ct" --user 1000 -- tmux send-keys -t "$target" -l -- "$text" </dev/null
+  fi
   # Give the terminal agent time to finish paste handling before submitting.
   # An Enter sent during that window can be consumed without submitting.
   sleep 2
@@ -193,9 +219,10 @@ wait_ready() {
 }
 
 background() {   # background <wt> [prompt]
-  local wt=$1 prompt=${2:-} ct
+  local wt=$1 prompt=${2:-} ct kind=send hint=""
   ct=$(containers "$wt" | head -1)
   if [[ -z $ct ]]; then
+    kind=$SESSION_KIND
     # Coi's setup output is long; keep it in a log and show it only on failure.
     local log; log=$(mktemp "${TMPDIR:-/tmp}/coi-task-bg.XXXXXX")
     if ! (cd "$wt" && "${COI[@]}" shell --background) >"$log" 2>&1; then
@@ -206,7 +233,14 @@ background() {   # background <wt> [prompt]
     ct=$(container "$wt")
     say "started $ct"
   fi
+  # A new container gets the notes mount; one that runs already has it (or
+  # predates it: no hint then, the agent couldn't write there).
+  if mount_notes "$ct" && [[ $kind != send ]]; then hint=$NOTES_HINT; fi
   if [[ -n $prompt ]]; then
+    save_prompt "$TASK_REPO" "$TASK_NAME" "$kind" "$prompt"
+    if [[ -n $hint ]]; then
+      if [[ $prompt == *$'\n'* ]]; then prompt+=$'\n\n'"$hint"; else prompt+=" $hint"; fi
+    fi
     wait_ready "$ct"
     tmux_send "$ct" "$prompt"
     say "prompt sent to $ct"
@@ -247,9 +281,11 @@ bad_mode() {   # explain a rejected mode in one line instead of the whole help
 # Start the agent in a task worktree in the requested mode.
 session() {
   local wt=$1; shift
+  task_record "$wt"
   case "${1:-}" in
     "")
       trust "$wt"
+      mount_later "$wt"
       cd "$wt" && exec "${COI[@]}" shell ;;
     --bg)
       trust "$wt"
@@ -262,6 +298,8 @@ session() {
     -p|--prompt)
       [[ $# -eq 2 && -n $2 ]] || usage 1
       trust "$wt"
+      save_prompt "$TASK_REPO" "$TASK_NAME" "$SESSION_KIND" "$2"
+      mount_later "$wt"
       cd "$wt" && exec "${COI[@]}" run --prompt "$2" ;;
     --)
       [[ $# -ge 2 ]] || usage 1; shift
@@ -270,10 +308,11 @@ session() {
   esac
 }
 
-stop_sessions() {   # stop_sessions <wt>: shut down every session of a worktree
+stop_sessions() {   # stop_sessions <wt> [task dir]: shut down every session of a worktree
   local ct
   while read -r ct; do
     [[ -n $ct ]] || continue
+    pull_transcripts "$ct" "${2:-}"
     coi shutdown "$ct" >/dev/null 2>&1 || coi kill "$ct" >/dev/null
     say "stopped $ct"
   done < <(containers "$1")
@@ -319,6 +358,7 @@ use_profile() {
     p=$(git -C "$1" config --get "$key" || true)
   fi
   if [[ -n $p ]]; then COI=(coi --profile "$p"); fi
+  PROFILE=$p
 }
 forget_profile() { git -C "$1" config --remove-section "coi-task.$2" 2>/dev/null || true; }
 
@@ -332,15 +372,117 @@ split_profile() {
   fi
 }
 
+# ---------------------------------------------------------------- task record
+# ~/.coi/tasks/<repo>/<task>/: see the help at the top.
+task_home() { echo "$TASKS/$1/$2"; }   # task_home <repo> <task>
+
+task_record() {   # task_record <wt>: create the folder, (re)write task.json
+  [[ -n $TASK_REPO && -n $TASK_NAME ]] || return 0
+  local d cur='{}'; d=$(task_home "$TASK_REPO" "$TASK_NAME")
+  mkdir -p -m 700 "$d" && mkdir -p "$d/prompts" "$d/notes" || { say "note: cannot create $d"; return 0; }
+  [[ -s $d/task.json ]] && cur=$(<"$d/task.json")
+  jq --arg repo "$TASK_REPO" --arg task "$TASK_NAME" --arg wt "$1" --arg p "$PROFILE" \
+     --arg now "$(date -Iseconds)" \
+     '.repo = $repo | .task = $task | .branch = "agent/" + $task | .worktree = $wt
+      | .created = (.created // $now) | .profile = $p' <<<"$cur" >"$d/task.json.tmp" \
+    && mv "$d/task.json.tmp" "$d/task.json" || say "note: could not write $d/task.json"
+}
+
+save_prompt() {   # save_prompt <repo> <task> <kind> <text>: prompts/<date>-<kind>.md
+  [[ -n $1 && -n $2 ]] || return 0
+  local d f n=1; d="$(task_home "$1" "$2")/prompts"
+  mkdir -p "$d" 2>/dev/null || return 0
+  f="$d/$(date +%Y%m%d-%H%M%S)-$3.md"
+  while [[ -e $f ]]; do f="$d/$(date +%Y%m%d-%H%M%S)-$3-$((n++)).md"; done
+  printf '%s\n' "$4" >"$f" || say "note: could not save the prompt in $d"
+}
+
+# The task's notes/ into its container at $NOTES_MOUNT (read-write), as an
+# Incus disk device: Coi has no per-session mounts. Same uid mapping as the
+# workspace, so the agent can write there. Fails quietly (returns 1).
+mount_notes() {   # mount_notes <container>
+  ((NOTES)) && [[ -n $TASK_REPO && -n $TASK_NAME ]] || return 1
+  local d; d="$(task_home "$TASK_REPO" "$TASK_NAME")/notes"
+  incus config device get "$1" coi-task-notes source >/dev/null 2>&1 && return 0
+  mkdir -p "$d" 2>/dev/null || return 1
+  if ! incus config device add "$1" coi-task-notes disk source="$d" path="$NOTES_MOUNT" >/dev/null 2>&1; then
+    say "note: could not mount $d into $1 (no notes for this session)"
+    return 1
+  fi
+}
+
+# For sessions coi-task can't wait for (interactive, headless): mount the notes
+# as soon as the container is up, from the background.
+mount_later() {   # mount_later <wt>
+  ((NOTES)) || return 0
+  (
+    for ((i = 0; i < 90; i++)); do
+      ct=$(containers "$1" | head -1)
+      if [[ -n $ct ]]; then mount_notes "$ct"; exit 0; fi
+      sleep 2
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  disown
+}
+
+# The agent's transcripts (Claude: ~/.claude/projects, Codex: ~/.codex/sessions,
+# .jsonl with the whole conversation), straight from its container before it
+# goes: into transcripts/<container>/. Best effort.
+pull_transcripts() {   # pull_transcripts <container> <task dir>
+  [[ -n $2 && -d $2 ]] || return 0
+  local dst="$2/transcripts/$1"
+  mkdir -p "$dst" || return 0
+  # shellcheck disable=SC2016  # for the container's shell
+  incus exec -T "$1" --user 1000 -- sh -c 'h=$(getent passwd 1000 | cut -d: -f6); cd "$h" &&
+    tar -cf - $(ls -d .claude/projects .codex/sessions 2>/dev/null)' </dev/null 2>/dev/null \
+    | tar -C "$dst" -xf - 2>/dev/null || true
+  rmdir "$dst" 2>/dev/null || true    # nothing there
+}
+
+# After done/drop: keep the record, out of the way of a new task of the same name.
+archive_task() {   # archive_task <repo> <task>
+  local d a; d=$(task_home "$1" "$2")
+  [[ -d $d ]] || return 0
+  a="$TASKS/$1/.archive/$2-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${a%/*}" && mv "$d" "$a" && say "kept its prompts and notes in $a"
+}
+
+cmd_notes() {
+  [[ $# -eq 2 ]] || usage 1
+  valid "$1"; valid "$2"
+  local d f
+  d=$(task_home "$1" "$2")
+  if [[ ! -d $d ]]; then    # done or dropped: the newest archived one
+    d=$(ls -1d "$TASKS/$1/.archive/$2"-* 2>/dev/null | tail -n 1 || true)
+    [[ -n $d ]] || die "no record of $1 $2 in $TASKS"
+  fi
+  echo "# $d"
+  [[ -s $d/task.json ]] && jq -r 'to_entries[] | "  \(.key): \(.value)"' "$d/task.json"
+  for f in "$d"/prompts/*; do
+    [[ -f $f ]] || continue
+    printf '\n## prompt %s\n' "${f##*/}"; cat "$f"
+  done
+  for f in "$d"/notes/*; do
+    [[ -f $f ]] || continue
+    printf '\n## notes/%s\n' "${f##*/}"; cat "$f"
+  done
+  if [[ -d $d/transcripts ]]; then
+    printf '\n## transcripts\n'
+    for f in "$d"/transcripts/*/; do [[ -d $f ]] && echo "  $f"; done
+  fi
+  [[ -e $d/notes/NOTES.md ]] || printf '\n(no notes from the agent yet: %s/notes, %s in its container)\n' "$d" "$NOTES_MOUNT"
+}
+
 cmd_init() {
-  [[ $# -eq 1 ]] || usage 1
+  [[ $# -eq 1 || $# -eq 2 ]] || usage 1
   valid "$1"
-  local repo="$SRC/$1"
+  local repo="$SRC/$1" base=${2:-main}
+  git check-ref-format --branch "$base" >/dev/null 2>&1 || die "invalid branch name: '$base'"
   [[ -e $repo ]] && die "$repo already exists"
   mkdir -p "$SRC"
-  git init -q -b main "$repo"
+  git init -q -b "$base" "$repo"
   # Non-bare, because worktrees hang off it; updateInstead lets a push to the
-  # checked-out main update the files as well (nobody edits ~/src/<repo>).
+  # checked-out branch (main or master) update the files as well (nobody edits ~/src/<repo>).
   git -C "$repo" config receive.denyCurrentBranch updateInstead
   exclude_placeholders "$repo"
   echo "coi-task: $repo ready for pushes"
@@ -359,6 +501,7 @@ cmd_new() {
   git -C "$repo" worktree add -q "$wt" -b "$branch"
   forget_profile "$repo" "$2"    # a leftover from an earlier task of the same name
   use_profile "$repo" "$2" "$PROFILE_ARG"
+  SESSION_KIND=new
   session "$wt" ${ARGS[@]+"${ARGS[@]}"}
 }
 
@@ -390,6 +533,7 @@ cmd_peek() {
 cmd_send() {
   [[ $# -eq 3 && -n $3 ]] || usage 1
   local wt ct; wt=$(wt_dir "$1" "$2"); ct=$(container "$wt")
+  save_prompt "$1" "$2" send "$3"
   tmux_send "$ct" "$3"
 }
 
@@ -399,9 +543,12 @@ cmd_send() {
 # started yet; that's what the repeated checks are for, too.
 # The agent's screen, from tmux in the container directly: a quarter of the
 # time `coi tmux capture` takes. -T: no pty. Fails (can't find session) when
-# the agent's tmux session is gone.
+# the agent's tmux session is gone; exits 124 when the container doesn't answer
+# in time (frozen, or throttled at its memory limit) - an exec into it would
+# otherwise hang, and with it every `list` and the TUI's polling.
 capture() {   # capture <container>
-  incus exec -T "$1" --user 1000 -- tmux capture-pane -p -t "=coi-$1:" </dev/null
+  timeout -k 2 "${COI_TASK_CAPTURE_TIMEOUT:-10}" \
+    incus exec -T "$1" --user 1000 -- tmux capture-pane -p -t "=coi-$1:" </dev/null
 }
 
 # What the agent in a container is doing, read from its screen (like `wait`):
@@ -409,12 +556,17 @@ capture() {   # capture <container>
 #   asking    a question or approval on screen (permission, trust, login, a choice)
 #   waiting   its input box is back: the turn ended - done, or it wants a reply
 #   no agent  the container runs but the agent's tmux session is gone
+#   unresponsive  the container didn't answer in time (overloaded: memory limit, CPU)
 #   starting  none of these yet (booting, or a screen it doesn't know)
 # Best effort: it matches the agents' own screen text. Only the bottom of the
 # screen counts, so text in the conversation can't fool it.
 agent_state() {   # agent_state <container>
-  local screen
-  if ! screen=$(capture "$1" 2>&1); then
+  local screen rc=0
+  screen=$(capture "$1" 2>&1) || rc=$?
+  if ((rc == 124 || rc == 137)); then
+    echo unresponsive
+    return 0
+  elif ((rc)); then
     if grep -qiE "can't find session|no server running|error connecting" <<<"$screen"; then
       echo "no agent"
     else
@@ -435,7 +587,7 @@ agent_state() {   # agent_state <container>
 }
 
 # "+4 commits, 3 uncommitted" / "+4 commits, clean" for a task worktree:
-# commits on agent/<task> not in the repo's checked-out branch (main).
+# commits on agent/<task> not in the repo's checked-out branch (main or master).
 work_summary() {   # work_summary <repo dir> <task> <worktree>
   local n d
   n=$(git -C "$1" rev-list --count "HEAD..refs/heads/agent/$2" 2>/dev/null || echo "?")
@@ -528,23 +680,24 @@ cmd_stop() {
   [[ $# -eq 2 ]] || usage 1
   local wt; wt=$(wt_dir "$1" "$2")
   [[ -n $(containers "$wt") ]] || { say "no running session for $wt"; return 0; }
-  stop_sessions "$wt"
+  stop_sessions "$wt" "$(task_home "$1" "$2")"
 }
 
 cmd_done() {
   [[ $# -eq 2 ]] || usage 1
   local repo; repo=$(repo_dir "$1"); valid "$2"
   local wt="$SRC/$1-$2" branch="agent/$2"
-  # Check BEFORE touching anything: merged means contained in main, which the
-  # laptop updates with `git agent sync` after merging. A squash or rebase
+  # Check BEFORE touching anything: merged means contained in the checked-out
+  # branch (main or master), which the laptop updates with `git agent sync`
+  # after merging. A squash or rebase
   # merge doesn't count - use drop then.
   if git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null \
      && ! git -C "$repo" merge-base --is-ancestor "$branch" HEAD; then
-    die "$branch is not in main - nothing removed. Merge it on the laptop and run 'git agent sync' first,
+    die "$branch is not in $(git -C "$repo" symbolic-ref -q --short HEAD || echo HEAD) - nothing removed. Merge it on the laptop and run 'git agent sync' first,
 or discard it with: coi-task drop $1 $2"
   fi
   if [[ -d $wt ]]; then
-    stop_sessions "$wt"
+    stop_sessions "$wt" "$(task_home "$1" "$2")"
     remove_worktree "$repo" "$wt"    # refuses if the worktree has uncommitted changes
   fi
   git -C "$repo" worktree prune
@@ -553,6 +706,7 @@ or discard it with: coi-task drop $1 $2"
   fi
   forget_profile "$repo" "$2"
   claude_state del "$wt"
+  archive_task "$1" "$2" || true
   say "done: $1 $2"
 }
 
@@ -572,7 +726,7 @@ cmd_drop() {
     [[ $ans == [yY]* ]] || die "nothing removed"
   fi
   if [[ -d $wt ]]; then
-    stop_sessions "$wt"
+    stop_sessions "$wt" "$(task_home "$1" "$2")"
     remove_worktree "$repo" "$wt" --force
   fi
   git -C "$repo" worktree prune
@@ -581,6 +735,7 @@ cmd_drop() {
   fi
   forget_profile "$repo" "$2"
   claude_state del "$wt"
+  archive_task "$1" "$2" || true
   say "dropped: $1 $2 (on the laptop, 'git agent list' prunes it there too)"
 }
 
@@ -592,7 +747,7 @@ cmd_remove() {
   while read -r wt; do
     wts+=("$wt")
   done < <(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2)
-  # Agent branches not in main are work that exists only here.
+  # Agent branches not in main (or master) are work that exists only here.
   while read -r b; do
     [[ -n $b ]] || continue
     git -C "$repo" merge-base --is-ancestor "$b" HEAD 2>/dev/null || unmerged+=("$b")
@@ -608,9 +763,12 @@ cmd_remove() {
   # Worktrees first, the usual way (stop the session, wait for Coi to release
   # its protected paths); if one can't be removed, stop before deleting anything.
   for wt in ${wts[@]+"${wts[@]}"}; do
-    stop_sessions "$wt"
+    stop_sessions "$wt" "$(task_home "$1" "${wt#"$repo"-}")"
     if [[ -d $wt ]]; then remove_worktree "$repo" "$wt" --force; fi
     claude_state del "$wt"
+    if [[ $wt == "$repo"-* ]]; then
+      archive_task "$1" "${wt#"$repo"-}" || true
+    fi
     say "removed $wt"
   done
   stop_sessions "$repo"
@@ -653,7 +811,7 @@ cmd_list() {
 }
 
 case "${1:-}" in
-  init|new|shell|attach|peek|send|wait|status|wip|commit|stop|done|drop|list|remove) c=$1; shift; "cmd_$c" "$@" ;;
+  init|new|shell|attach|peek|send|wait|status|wip|commit|stop|done|drop|list|remove|notes) c=$1; shift; "cmd_$c" "$@" ;;
   -h|--help|help|"") usage 0 ;;
   *) usage 1 ;;
 esac
